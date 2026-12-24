@@ -113,8 +113,47 @@ class UpdateManagerTests(unittest.TestCase):
             with patch.object(update_manager, "app_root", return_value=Path(tmp)), \
                     patch.object(update_manager, "urlopen", return_value=_FakeResponse(payload)):
                 with self.assertRaises(RuntimeError):
-                    update_manager.download_update(bad_manifest)
+                    update_manager.download_update(bad_manifest, attempts=1)
             self.assertFalse(target.exists())
+
+    def test_read_url_retries_transient_connection_drop(self):
+        calls = []
+
+        def fake_urlopen(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionResetError("transient")
+            return _FakeResponse(b'{"ok": true}')
+
+        with patch.object(update_manager, "urlopen", side_effect=fake_urlopen), \
+                patch.object(update_manager.time, "sleep"):
+            data = update_manager._read_url("https://example.test/release")
+        self.assertEqual(data, b'{"ok": true}')
+        self.assertEqual(len(calls), 2)
+
+    def test_download_update_retries_transient_connection_drop(self):
+        payload = b"retry-ok"
+        manifest = {
+            "package": "pkg.zip",
+            "download_url": "https://example.test/pkg.zip",
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        calls = []
+
+        def fake_urlopen(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionResetError("transient")
+            return _FakeResponse(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(update_manager, "app_root", return_value=Path(tmp)), \
+                    patch.object(update_manager, "urlopen", side_effect=fake_urlopen), \
+                    patch.object(update_manager.time, "sleep"):
+                pkg = update_manager.download_update(manifest)
+            self.assertEqual(pkg.read_bytes(), payload)
+            self.assertEqual(len(calls), 2)
 
 
 class UpdaterTests(unittest.TestCase):

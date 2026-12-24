@@ -8,6 +8,7 @@ import os
 import ssl
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -72,14 +73,25 @@ def is_newer(remote: str, local: str) -> bool:
     return _version_tuple(remote) > _version_tuple(local)
 
 
-def _read_url(url: str, timeout: int = 20) -> bytes:
-    request = Request(url, headers={
+def _read_url(url: str, timeout: int = 20, attempts: int = 3) -> bytes:
+    headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-    })
-    with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
-        return response.read()
+    }
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            request = Request(url, headers=headers)
+            with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
+                return response.read()
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(1.0 * (attempt + 1))
+    if last_exc is None:
+        raise RuntimeError("Không tải được dữ liệu cập nhật.")
+    raise last_exc
 
 
 def check_for_update() -> dict:
@@ -101,30 +113,41 @@ def check_for_update() -> dict:
     return manifest
 
 
-def download_update(manifest: dict, progress=None) -> Path:
+def download_update(manifest: dict, progress=None, attempts: int = 3) -> Path:
     target_dir = app_root() / "update_download"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / str(manifest["package"])
-    request = Request(manifest["download_url"], headers={"User-Agent": USER_AGENT})
-    digest = hashlib.sha256()
-    with urlopen(request, timeout=60, context=_ssl_context()) as response, open(target, "wb") as stream:
-        total = int(response.headers.get("Content-Length") or manifest.get("size") or 0)
-        received = 0
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            stream.write(chunk)
-            digest.update(chunk)
-            received += len(chunk)
-            if progress:
-                progress(received, total)
     expected = str(manifest.get("sha256") or "").lower().strip()
-    actual = digest.hexdigest().lower()
-    if not expected or actual != expected:
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
         target.unlink(missing_ok=True)
-        raise RuntimeError("Gói cập nhật sai SHA-256 hoặc tải chưa hoàn chỉnh.")
-    return target
+        try:
+            request = Request(manifest["download_url"], headers={"User-Agent": USER_AGENT})
+            digest = hashlib.sha256()
+            with urlopen(request, timeout=60, context=_ssl_context()) as response, open(target, "wb") as stream:
+                total = int(response.headers.get("Content-Length") or manifest.get("size") or 0)
+                received = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    stream.write(chunk)
+                    digest.update(chunk)
+                    received += len(chunk)
+                    if progress:
+                        progress(received, total)
+            actual = digest.hexdigest().lower()
+            if not expected or actual != expected:
+                raise RuntimeError("Gói cập nhật sai SHA-256 hoặc tải chưa hoàn chỉnh.")
+            return target
+        except Exception as exc:
+            target.unlink(missing_ok=True)
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(1.0 * (attempt + 1))
+    if last_exc is None:
+        raise RuntimeError("Không tải được gói cập nhật.")
+    raise last_exc
 
 
 def launch_updater(package_path: Path, target_version: str, runtime_update: bool = False) -> None:
