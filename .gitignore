@@ -24,6 +24,11 @@ temp/
 output/
 output_v2/
 build_v2/
+build_offline/
+release_out/
+update_backup/
+update_download/
+update_success.json
 system_data/
 ReviewVideoPro_V2.exe
 dist/

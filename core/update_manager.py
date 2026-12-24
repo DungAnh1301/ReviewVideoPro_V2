@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-DEFAULT_GITHUB_REPO = "DungAnh1301/ReviewVideoPro"
+DEFAULT_GITHUB_REPO = "DungAnh1301/ReviewVideoPro_V2"
 USER_AGENT = "ReviewVideoPro-Updater/1.0"
 
 
@@ -131,6 +131,10 @@ def launch_updater(package_path: Path, target_version: str, runtime_update: bool
     python_exe = app_root() / "runtime" / "python" / "python.exe"
     if not python_exe.is_file():
         python_exe = Path(sys.executable)
+        if python_exe.name.lower() == "pythonw.exe":
+            console_exe = python_exe.with_name("python.exe")
+            if console_exe.is_file():
+                python_exe = console_exe
     updater_script = app_root() / "core" / "updater.py"
     if not updater_script.is_file():
         updater_script = app_root() / "updater.py"

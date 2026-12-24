@@ -1691,6 +1691,44 @@ def _install_modal_crash_guard() -> None:
     app._modal_crash_guard = guard
 
 
+class UpdateCheckWorker(QThread):
+    """Kiểm tra bản phát hành mới nhất trên GitHub Release ở luồng nền."""
+
+    finished_check = Signal(bool, dict, str)
+
+    def run(self):
+        from core import update_manager
+
+        try:
+            manifest = update_manager.check_for_update()
+            self.finished_check.emit(True, manifest, "")
+        except Exception as exc:
+            self.finished_check.emit(False, {}, str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Tải gói cập nhật + xác minh SHA-256 ở luồng nền."""
+
+    finished_download = Signal(bool, str, dict, str)
+    progress_changed = Signal(int, int)
+
+    def __init__(self, manifest: dict):
+        super().__init__()
+        self.manifest = manifest
+
+    def run(self):
+        from core import update_manager
+
+        try:
+            pkg = update_manager.download_update(
+                self.manifest,
+                progress=lambda done, total: self.progress_changed.emit(int(done), int(total)),
+            )
+            self.finished_download.emit(True, str(pkg), self.manifest, "")
+        except Exception as exc:
+            self.finished_download.emit(False, "", self.manifest, str(exc))
+
+
 # ======================================================================
 # MAIN STUDIO WINDOW (AUTOTT ULTRA-COMPACT EDITION)
 # ======================================================================
@@ -1718,6 +1756,9 @@ class ReviewVideoV2Window(QMainWindow):
         self._api_pool_records: list[dict[str, Any]] = []
         self._avatar_cache: dict[str, QIcon] = {}
         self._avatar_inflight: set[str] = set()
+        self.upd_worker: UpdateCheckWorker | None = None
+        self._update_dl_worker: UpdateDownloadWorker | None = None
+        self._pending_update: tuple[Path, str, bool] | None = None
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -1796,6 +1837,15 @@ class ReviewVideoV2Window(QMainWindow):
             st_lay.addWidget(lbl)
         sb_lay.addWidget(st_box)
 
+        from core import update_manager as _um_ver
+        self.lbl_sb_version = QLabel(f"Phiên bản v{_um_ver.current_version()}")
+        self.lbl_sb_version.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sb_version.setToolTip(f"Repo cập nhật: {_um_ver.github_repo()}")
+        self.lbl_sb_version.setStyleSheet(
+            "font-size: 10px; color: #64748b; border: none; background: transparent;"
+        )
+        sb_lay.addWidget(self.lbl_sb_version)
+
         h_main.addWidget(sidebar)
 
         # ---- RIGHT WORKSPACES ----
@@ -1810,6 +1860,8 @@ class ReviewVideoV2Window(QMainWindow):
         self._trigger_background_cloud_sync()
         self._trigger_background_api_pool_sync()
         self._trigger_background_filter_prewarm()
+        # Tự động kiểm tra bản cập nhật mới trên GitHub Release khi khởi động (im lặng).
+        QTimer.singleShot(4000, lambda: self._check_github_update(silent=True))
         if recovered:
             self.statusBar().showMessage(f"♻️ Đã phục hồi an toàn {recovered} tác vụ gián đoạn trước đó.")
         else:
@@ -2509,6 +2561,8 @@ class ReviewVideoV2Window(QMainWindow):
         self._refresh_accounts_table()
         self._refresh_sidebar_status()
         self.statusBar().showMessage(f"🏁 {summary}")
+        if getattr(self, "_pending_update", None):
+            QTimer.singleShot(800, self._apply_pending_update_if_any)
 
     # ==================================================================
     # PAGE 1: YOUTUBE CHANNELS POOL (AUTOTT SINGLE-TOOLBAR + DOUBLE-CLICK)
@@ -3428,6 +3482,27 @@ class ReviewVideoV2Window(QMainWindow):
         sys_v.addStretch()
         grid.addWidget(gb_sys, 1, 1)
 
+        # ── SOFTWARE UPDATE ──
+        gb_upd = QGroupBox("🔄 5. Cập nhật phần mềm (Tự động)")
+        upd_v = QVBoxLayout(gb_upd)
+        upd_v.setContentsMargins(8, 10, 8, 8)
+        upd_v.setSpacing(6)
+        from core import update_manager as _um_ui
+        self.lbl_update_status = QLabel(
+            f"Phiên bản hiện tại: v{_um_ui.current_version()} — tự kiểm tra bản mới khi khởi động."
+        )
+        self.lbl_update_status.setWordWrap(True)
+        self.lbl_update_status.setStyleSheet("color:#94a3b8; font-size:11px;")
+        self.btn_check_update = QPushButton("🔄 Kiểm tra cập nhật")
+        self.btn_check_update.setProperty("class", "btn-primary")
+        self.btn_check_update.clicked.connect(lambda: self._check_github_update(silent=False))
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(6)
+        upd_row.addWidget(self.lbl_update_status, 1)
+        upd_row.addWidget(self.btn_check_update)
+        upd_v.addLayout(upd_row)
+        grid.addWidget(gb_upd, 2, 0, 1, 2)
+
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         grid.setRowStretch(0, 1)
@@ -4078,6 +4153,131 @@ class ReviewVideoV2Window(QMainWindow):
         if not silent:
             QMessageBox.information(self, "Đã lưu", "✅ Đã lưu Cài Đặt Hệ Thống V2!")
 
+    # ==================================================================
+    # AUTO UPDATE FROM GITHUB RELEASES
+    # ==================================================================
+    def _update_widgets(self):
+        return getattr(self, "btn_check_update", None), getattr(self, "lbl_update_status", None)
+
+    def _set_update_ui(self, status: str = "", btn_text: str = "🔄 Kiểm tra cập nhật", enabled: bool = True) -> None:
+        btn, lbl = self._update_widgets()
+        if btn is not None:
+            btn.setEnabled(bool(enabled))
+            btn.setText(btn_text)
+        if lbl is not None and status:
+            lbl.setText(status)
+
+    def _check_github_update(self, silent: bool = False) -> None:
+        from core import update_manager
+
+        if getattr(self, "upd_worker", None) is not None and self.upd_worker.isRunning():
+            return
+        if getattr(self, "_update_dl_worker", None) is not None and self._update_dl_worker.isRunning():
+            return
+        self._set_update_ui(
+            "" if silent else "⏳ Đang kiểm tra bản cập nhật trên GitHub...",
+            "⏳ Đang kiểm tra...",
+            False,
+        )
+        self.upd_worker = UpdateCheckWorker()
+        self.upd_worker.finished_check.connect(
+            lambda ok, mf, err, s=silent: self._on_github_update_done(ok, mf, err, silent=s)
+        )
+        self.upd_worker.start()
+
+    def _on_github_update_done(self, ok: bool, manifest: dict[str, Any], err: str, silent: bool = False) -> None:
+        from core import update_manager
+
+        cur = update_manager.current_version()
+        if not ok:
+            self._set_update_ui(f"⚠️ Không kiểm tra được cập nhật (phiên bản v{cur}).", "🔄 Kiểm tra cập nhật", True)
+            if not silent:
+                QMessageBox.warning(
+                    self,
+                    "Kiểm tra cập nhật",
+                    f"Không kiểm tra được bản cập nhật từ GitHub ({update_manager.github_repo()}):\n{err}",
+                )
+            return
+        if not manifest.get("available"):
+            self._set_update_ui(f"✅ Đang dùng phiên bản mới nhất v{cur}.", "🔄 Kiểm tra cập nhật", True)
+            if not silent:
+                QMessageBox.information(
+                    self, "Đã là bản mới nhất", f"Bạn đang dùng phiên bản mới nhất (v{cur})."
+                )
+            return
+        new_ver = str(manifest.get("version") or "")
+        self._set_update_ui(
+            f"⬇️ Có bản mới v{new_ver} — đang tải tự động...",
+            f"⏳ Đang tải v{new_ver}...",
+            False,
+        )
+        self._append_run_log(f"🔄 Phát hiện bản cập nhật mới v{new_ver} trên GitHub — đang tải tự động...")
+        self._update_dl_worker = UpdateDownloadWorker(manifest)
+        self._update_dl_worker.progress_changed.connect(self._on_update_progress)
+        self._update_dl_worker.finished_download.connect(
+            lambda dl_ok, pkg_path, mf, dl_err, s=silent: self._on_update_downloaded(
+                dl_ok, pkg_path, mf, dl_err, silent=s
+            )
+        )
+        self._update_dl_worker.start()
+
+    def _on_update_progress(self, done: int, total: int) -> None:
+        if total > 0:
+            self._set_update_ui(
+                f"⬇️ Đang tải bản cập nhật... {min(100, done * 100 // total)}%", "⏳ Đang tải...", False
+            )
+
+    def _on_update_downloaded(
+        self, ok: bool, pkg_path: str, manifest: dict[str, Any], err: str, silent: bool = False
+    ) -> None:
+        from core import update_manager  # noqa: F401
+
+        new_ver = str(manifest.get("version") or "")
+        if not ok or not pkg_path:
+            self._set_update_ui(f"⚠️ Tải bản cập nhật v{new_ver} thất bại.", "🔄 Kiểm tra cập nhật", True)
+            self._append_run_log(f"⚠️ Tự động tải bản cập nhật v{new_ver} thất bại: {err}")
+            if not silent:
+                QMessageBox.warning(self, "Lỗi cập nhật", f"Tải bản cập nhật v{new_ver} thất bại:\n{err}")
+            return
+        active_worker = getattr(self, "_worker", None)
+        runtime_update = bool(manifest.get("runtime_update"))
+        if active_worker is not None and active_worker.isRunning():
+            self._pending_update = (Path(pkg_path), new_ver, runtime_update)
+            self._set_update_ui(
+                f"✅ Đã tải v{new_ver} — sẽ tự cập nhật và khởi động lại ngay khi job hiện tại xong.",
+                "⏳ Chờ job hiện tại...",
+                True,
+            )
+            self._append_run_log(f"✅ Đã tải sẵn bản v{new_ver} — sẽ tự cập nhật sau khi job hiện tại xong!")
+            return
+        self._apply_update_package(Path(pkg_path), new_ver, runtime_update, silent=silent)
+
+    def _apply_update_package(
+        self, pkg_path: Path, new_ver: str, runtime_update: bool = False, silent: bool = False
+    ) -> None:
+        from core import update_manager
+
+        try:
+            self._set_update_ui(f"🔄 Đang cập nhật lên v{new_ver} và khởi động lại...", "⏳ Đang cập nhật...", False)
+            self._append_run_log(f"🔄 Đang áp dụng bản cập nhật v{new_ver} và khởi động lại ReviewVideo Pro V2...")
+            self.statusBar().showMessage(f"🔄 Đang cập nhật lên v{new_ver}...")
+            update_manager.launch_updater(pkg_path, new_ver, runtime_update=runtime_update)
+            QApplication.quit()
+        except Exception as exc:
+            self._pending_update = None
+            self._set_update_ui(f"⚠️ Không thể cập nhật lên v{new_ver}: {exc}", "🔄 Kiểm tra cập nhật", True)
+            self._append_run_log(f"⚠️ Không thể tự cập nhật lên v{new_ver}: {exc}")
+            if not silent:
+                QMessageBox.warning(self, "Lỗi cập nhật", f"Không thể áp dụng bản cập nhật v{new_ver}:\n{exc}")
+
+    def _apply_pending_update_if_any(self) -> None:
+        pending = getattr(self, "_pending_update", None)
+        if not pending:
+            return
+        self._pending_update = None
+        pkg_path, new_ver, runtime_update = pending
+        self._apply_update_package(pkg_path, new_ver, runtime_update, silent=True)
+
     def _open_v2_output_dir(self) -> None:
         out_root = Path(str(self.v2_settings.get("output_dir") or (APP_ROOT / "output_v2")))
         out_root.mkdir(parents=True, exist_ok=True)
@@ -4087,7 +4287,12 @@ class ReviewVideoV2Window(QMainWindow):
             pass
 
     def _wait_async_workers(self, timeout_ms: int = 2500) -> None:
-        for w in list(getattr(self, "_bg_workers", []) or []):
+        workers = list(getattr(self, "_bg_workers", []) or [])
+        for attr in ("upd_worker", "_update_dl_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                workers.append(w)
+        for w in workers:
             try:
                 if w.isRunning():
                     w.wait(timeout_ms)
