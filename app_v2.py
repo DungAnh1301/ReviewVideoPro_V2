@@ -1857,11 +1857,12 @@ class ReviewVideoV2Window(QMainWindow):
         h_main.addWidget(self.stack, 1)
 
         self._refresh_all_views()
-        self._trigger_background_cloud_sync()
-        self._trigger_background_api_pool_sync()
-        self._trigger_background_filter_prewarm()
-        # Tự động kiểm tra bản cập nhật mới trên GitHub Release khi khởi động (im lặng).
-        QTimer.singleShot(4000, lambda: self._check_github_update(silent=True))
+        if "--self-test" not in sys.argv:
+            self._trigger_background_cloud_sync()
+            self._trigger_background_api_pool_sync()
+            self._trigger_background_filter_prewarm()
+            # Tự động kiểm tra bản cập nhật mới trên GitHub Release khi khởi động (im lặng).
+            QTimer.singleShot(4000, lambda: self._check_github_update(silent=True))
         if recovered:
             self.statusBar().showMessage(f"♻️ Đã phục hồi an toàn {recovered} tác vụ gián đoạn trước đó.")
         else:
