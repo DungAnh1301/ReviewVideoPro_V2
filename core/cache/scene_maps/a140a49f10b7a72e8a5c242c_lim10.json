@@ -1,0 +1,1940 @@
+{
+  "version": 3,
+  "source_fingerprint": "a140a49f10b7a72e8a5c242ceeeff63686e991578db5bbf48464b0603118d245",
+  "source_path": "E:\\reviewVideo\\temp\\watchvkn7P6_y5lhg_basic_preview_16x9_7d948b3f67\\source_video_low.mp4",
+  "source_duration": 1262.266667,
+  "fps": 30.0,
+  "detector": "pyscenedetect-adaptive",
+  "safe_margin": 0.35,
+  "target_limit": 10.0,
+  "default_max_broll_seconds": 10.0,
+  "created_at": 1795980912.5444033,
+  "scan_seconds": 11.317,
+  "raw_scene_count": 178,
+  "scenes": [
+    {
+      "id": 1,
+      "start": 0.0,
+      "end": 10.633333,
+      "duration": 10.633333,
+      "safe_start": 0.0,
+      "safe_end": 10.283333,
+      "usable_duration": 10.283333,
+      "shot_count": 4,
+      "sub_shots": [
+        [
+          0.0,
+          1.633333
+        ],
+        [
+          1.633333,
+          4.433333
+        ],
+        [
+          4.433333,
+          7.566667
+        ],
+        [
+          7.566667,
+          10.633333
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "start": 10.633333,
+      "end": 21.2,
+      "duration": 10.566667,
+      "safe_start": 10.983333,
+      "safe_end": 20.85,
+      "usable_duration": 9.866667,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          10.633333,
+          14.433333
+        ],
+        [
+          14.433333,
+          17.866667
+        ],
+        [
+          17.866667,
+          21.2
+        ]
+      ]
+    },
+    {
+      "id": 3,
+      "start": 21.2,
+      "end": 31.833333,
+      "duration": 10.633333,
+      "safe_start": 21.55,
+      "safe_end": 31.483333,
+      "usable_duration": 9.933333,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          21.2,
+          25.933333
+        ],
+        [
+          25.933333,
+          29.566667
+        ],
+        [
+          29.566667,
+          31.833333
+        ]
+      ]
+    },
+    {
+      "id": 4,
+      "start": 31.833333,
+      "end": 38.766667,
+      "duration": 6.933334,
+      "safe_start": 32.183333,
+      "safe_end": 38.416667,
+      "usable_duration": 6.233334,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          31.833333,
+          38.766667
+        ]
+      ]
+    },
+    {
+      "id": 5,
+      "start": 38.766667,
+      "end": 51.766667,
+      "duration": 13.0,
+      "safe_start": 39.116667,
+      "safe_end": 51.416667,
+      "usable_duration": 12.3,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          38.766667,
+          51.766667
+        ]
+      ]
+    },
+    {
+      "id": 6,
+      "start": 51.766667,
+      "end": 63.966667,
+      "duration": 12.2,
+      "safe_start": 52.116667,
+      "safe_end": 63.616667,
+      "usable_duration": 11.5,
+      "shot_count": 4,
+      "sub_shots": [
+        [
+          51.766667,
+          53.133333
+        ],
+        [
+          53.133333,
+          56.033333
+        ],
+        [
+          56.033333,
+          57.1
+        ],
+        [
+          57.1,
+          63.966667
+        ]
+      ]
+    },
+    {
+      "id": 7,
+      "start": 63.966667,
+      "end": 74.266667,
+      "duration": 10.3,
+      "safe_start": 64.316667,
+      "safe_end": 73.916667,
+      "usable_duration": 9.6,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          63.966667,
+          71.666667
+        ],
+        [
+          71.666667,
+          73.6
+        ],
+        [
+          73.6,
+          74.266667
+        ]
+      ]
+    },
+    {
+      "id": 8,
+      "start": 74.266667,
+      "end": 84.866667,
+      "duration": 10.6,
+      "safe_start": 74.616667,
+      "safe_end": 84.516667,
+      "usable_duration": 9.9,
+      "shot_count": 10,
+      "sub_shots": [
+        [
+          74.266667,
+          74.9
+        ],
+        [
+          74.9,
+          75.533333
+        ],
+        [
+          75.533333,
+          76.166667
+        ],
+        [
+          76.166667,
+          76.8
+        ],
+        [
+          76.8,
+          77.433333
+        ],
+        [
+          77.433333,
+          78.1
+        ],
+        [
+          78.1,
+          78.733333
+        ],
+        [
+          78.733333,
+          81.2
+        ],
+        [
+          81.2,
+          81.666667
+        ],
+        [
+          81.666667,
+          84.866667
+        ]
+      ]
+    },
+    {
+      "id": 9,
+      "start": 84.866667,
+      "end": 91.2,
+      "duration": 6.333333,
+      "safe_start": 85.216667,
+      "safe_end": 90.85,
+      "usable_duration": 5.633333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          84.866667,
+          91.2
+        ]
+      ]
+    },
+    {
+      "id": 10,
+      "start": 91.2,
+      "end": 99.866667,
+      "duration": 8.666667,
+      "safe_start": 91.55,
+      "safe_end": 99.516667,
+      "usable_duration": 7.966667,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          91.2,
+          98.7
+        ],
+        [
+          98.7,
+          99.866667
+        ]
+      ]
+    },
+    {
+      "id": 11,
+      "start": 99.866667,
+      "end": 106.233333,
+      "duration": 6.366666,
+      "safe_start": 100.216667,
+      "safe_end": 105.883333,
+      "usable_duration": 5.666666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          99.866667,
+          106.233333
+        ]
+      ]
+    },
+    {
+      "id": 12,
+      "start": 106.233333,
+      "end": 119.966667,
+      "duration": 13.733334,
+      "safe_start": 106.583333,
+      "safe_end": 119.616667,
+      "usable_duration": 13.033334,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          106.233333,
+          119.966667
+        ]
+      ]
+    },
+    {
+      "id": 13,
+      "start": 119.966667,
+      "end": 130.5,
+      "duration": 10.533333,
+      "safe_start": 120.316667,
+      "safe_end": 130.15,
+      "usable_duration": 9.833333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          119.966667,
+          130.5
+        ]
+      ]
+    },
+    {
+      "id": 14,
+      "start": 130.5,
+      "end": 137.2,
+      "duration": 6.7,
+      "safe_start": 130.85,
+      "safe_end": 136.85,
+      "usable_duration": 6.0,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          130.5,
+          132.2
+        ],
+        [
+          132.2,
+          137.2
+        ]
+      ]
+    },
+    {
+      "id": 15,
+      "start": 137.2,
+      "end": 150.333333,
+      "duration": 13.133333,
+      "safe_start": 137.55,
+      "safe_end": 149.983333,
+      "usable_duration": 12.433333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          137.2,
+          150.333333
+        ]
+      ]
+    },
+    {
+      "id": 16,
+      "start": 150.333333,
+      "end": 162.166667,
+      "duration": 11.833334,
+      "safe_start": 150.683333,
+      "safe_end": 161.816667,
+      "usable_duration": 11.133334,
+      "shot_count": 4,
+      "sub_shots": [
+        [
+          150.333333,
+          158.666667
+        ],
+        [
+          158.666667,
+          159.566667
+        ],
+        [
+          159.566667,
+          160.0
+        ],
+        [
+          160.0,
+          162.166667
+        ]
+      ]
+    },
+    {
+      "id": 17,
+      "start": 162.166667,
+      "end": 172.5,
+      "duration": 10.333333,
+      "safe_start": 162.516667,
+      "safe_end": 172.15,
+      "usable_duration": 9.633333,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          162.166667,
+          164.133333
+        ],
+        [
+          164.133333,
+          172.5
+        ]
+      ]
+    },
+    {
+      "id": 18,
+      "start": 172.5,
+      "end": 195.466667,
+      "duration": 22.966667,
+      "safe_start": 172.85,
+      "safe_end": 195.116667,
+      "usable_duration": 22.266667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          172.5,
+          195.466667
+        ]
+      ]
+    },
+    {
+      "id": 19,
+      "start": 195.466667,
+      "end": 202.733333,
+      "duration": 7.266666,
+      "safe_start": 195.816667,
+      "safe_end": 202.383333,
+      "usable_duration": 6.566666,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          195.466667,
+          200.0
+        ],
+        [
+          200.0,
+          200.933333
+        ],
+        [
+          200.933333,
+          202.733333
+        ]
+      ]
+    },
+    {
+      "id": 20,
+      "start": 202.733333,
+      "end": 213.3,
+      "duration": 10.566667,
+      "safe_start": 203.083333,
+      "safe_end": 212.95,
+      "usable_duration": 9.866667,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          202.733333,
+          208.533333
+        ],
+        [
+          208.533333,
+          210.333333
+        ],
+        [
+          210.333333,
+          213.3
+        ]
+      ]
+    },
+    {
+      "id": 21,
+      "start": 213.3,
+      "end": 227.466667,
+      "duration": 14.166667,
+      "safe_start": 213.65,
+      "safe_end": 227.116667,
+      "usable_duration": 13.466667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          213.3,
+          227.466667
+        ]
+      ]
+    },
+    {
+      "id": 22,
+      "start": 227.466667,
+      "end": 239.9,
+      "duration": 12.433333,
+      "safe_start": 227.816667,
+      "safe_end": 239.55,
+      "usable_duration": 11.733333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          227.466667,
+          239.9
+        ]
+      ]
+    },
+    {
+      "id": 23,
+      "start": 239.9,
+      "end": 253.266667,
+      "duration": 13.366667,
+      "safe_start": 240.25,
+      "safe_end": 252.916667,
+      "usable_duration": 12.666667,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          239.9,
+          242.566667
+        ],
+        [
+          242.566667,
+          253.266667
+        ]
+      ]
+    },
+    {
+      "id": 24,
+      "start": 253.266667,
+      "end": 286.8,
+      "duration": 33.533333,
+      "safe_start": 253.616667,
+      "safe_end": 286.45,
+      "usable_duration": 32.833333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          253.266667,
+          286.8
+        ]
+      ]
+    },
+    {
+      "id": 25,
+      "start": 286.8,
+      "end": 291.833333,
+      "duration": 5.033333,
+      "safe_start": 287.15,
+      "safe_end": 291.483333,
+      "usable_duration": 4.333333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          286.8,
+          291.833333
+        ]
+      ]
+    },
+    {
+      "id": 26,
+      "start": 291.833333,
+      "end": 314.9,
+      "duration": 23.066667,
+      "safe_start": 292.183333,
+      "safe_end": 314.55,
+      "usable_duration": 22.366667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          291.833333,
+          314.9
+        ]
+      ]
+    },
+    {
+      "id": 27,
+      "start": 314.9,
+      "end": 319.5,
+      "duration": 4.6,
+      "safe_start": 315.25,
+      "safe_end": 319.15,
+      "usable_duration": 3.9,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          314.9,
+          319.5
+        ]
+      ]
+    },
+    {
+      "id": 28,
+      "start": 319.5,
+      "end": 333.6,
+      "duration": 14.1,
+      "safe_start": 319.85,
+      "safe_end": 333.25,
+      "usable_duration": 13.4,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          319.5,
+          333.6
+        ]
+      ]
+    },
+    {
+      "id": 29,
+      "start": 333.6,
+      "end": 343.766667,
+      "duration": 10.166667,
+      "safe_start": 333.95,
+      "safe_end": 343.416667,
+      "usable_duration": 9.466667,
+      "shot_count": 4,
+      "sub_shots": [
+        [
+          333.6,
+          334.233333
+        ],
+        [
+          334.233333,
+          335.966667
+        ],
+        [
+          335.966667,
+          339.166667
+        ],
+        [
+          339.166667,
+          343.766667
+        ]
+      ]
+    },
+    {
+      "id": 30,
+      "start": 343.766667,
+      "end": 353.033333,
+      "duration": 9.266666,
+      "safe_start": 344.116667,
+      "safe_end": 352.683333,
+      "usable_duration": 8.566666,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          343.766667,
+          349.966667
+        ],
+        [
+          349.966667,
+          353.033333
+        ]
+      ]
+    },
+    {
+      "id": 31,
+      "start": 353.033333,
+      "end": 357.1,
+      "duration": 4.066667,
+      "safe_start": 353.383333,
+      "safe_end": 356.75,
+      "usable_duration": 3.366667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          353.033333,
+          357.1
+        ]
+      ]
+    },
+    {
+      "id": 32,
+      "start": 357.1,
+      "end": 368.8,
+      "duration": 11.7,
+      "safe_start": 357.45,
+      "safe_end": 368.45,
+      "usable_duration": 11.0,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          357.1,
+          368.8
+        ]
+      ]
+    },
+    {
+      "id": 33,
+      "start": 368.8,
+      "end": 378.8,
+      "duration": 10.0,
+      "safe_start": 369.15,
+      "safe_end": 378.45,
+      "usable_duration": 9.3,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          368.8,
+          378.8
+        ]
+      ]
+    },
+    {
+      "id": 34,
+      "start": 378.8,
+      "end": 392.466667,
+      "duration": 13.666667,
+      "safe_start": 379.15,
+      "safe_end": 392.116667,
+      "usable_duration": 12.966667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          378.8,
+          392.466667
+        ]
+      ]
+    },
+    {
+      "id": 35,
+      "start": 392.466667,
+      "end": 409.933333,
+      "duration": 17.466666,
+      "safe_start": 392.816667,
+      "safe_end": 409.583333,
+      "usable_duration": 16.766666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          392.466667,
+          409.933333
+        ]
+      ]
+    },
+    {
+      "id": 36,
+      "start": 409.933333,
+      "end": 421.1,
+      "duration": 11.166667,
+      "safe_start": 410.283333,
+      "safe_end": 420.75,
+      "usable_duration": 10.466667,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          409.933333,
+          414.233333
+        ],
+        [
+          414.233333,
+          416.866667
+        ],
+        [
+          416.866667,
+          421.1
+        ]
+      ]
+    },
+    {
+      "id": 37,
+      "start": 421.1,
+      "end": 432.166667,
+      "duration": 11.066667,
+      "safe_start": 421.45,
+      "safe_end": 431.816667,
+      "usable_duration": 10.366667,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          421.1,
+          430.2
+        ],
+        [
+          430.2,
+          432.166667
+        ]
+      ]
+    },
+    {
+      "id": 38,
+      "start": 432.166667,
+      "end": 445.5,
+      "duration": 13.333333,
+      "safe_start": 432.516667,
+      "safe_end": 445.15,
+      "usable_duration": 12.633333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          432.166667,
+          445.5
+        ]
+      ]
+    },
+    {
+      "id": 39,
+      "start": 445.5,
+      "end": 456.433333,
+      "duration": 10.933333,
+      "safe_start": 445.85,
+      "safe_end": 456.083333,
+      "usable_duration": 10.233333,
+      "shot_count": 4,
+      "sub_shots": [
+        [
+          445.5,
+          447.966667
+        ],
+        [
+          447.966667,
+          448.666667
+        ],
+        [
+          448.666667,
+          451.333333
+        ],
+        [
+          451.333333,
+          456.433333
+        ]
+      ]
+    },
+    {
+      "id": 40,
+      "start": 456.433333,
+      "end": 462.833333,
+      "duration": 6.4,
+      "safe_start": 456.783333,
+      "safe_end": 462.483333,
+      "usable_duration": 5.7,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          456.433333,
+          460.6
+        ],
+        [
+          460.6,
+          462.833333
+        ]
+      ]
+    },
+    {
+      "id": 41,
+      "start": 462.833333,
+      "end": 485.966667,
+      "duration": 23.133334,
+      "safe_start": 463.183333,
+      "safe_end": 485.616667,
+      "usable_duration": 22.433334,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          462.833333,
+          485.966667
+        ]
+      ]
+    },
+    {
+      "id": 42,
+      "start": 485.966667,
+      "end": 499.366667,
+      "duration": 13.4,
+      "safe_start": 486.316667,
+      "safe_end": 499.016667,
+      "usable_duration": 12.7,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          485.966667,
+          488.033333
+        ],
+        [
+          488.033333,
+          499.366667
+        ]
+      ]
+    },
+    {
+      "id": 43,
+      "start": 499.366667,
+      "end": 515.933333,
+      "duration": 16.566666,
+      "safe_start": 499.716667,
+      "safe_end": 515.583333,
+      "usable_duration": 15.866666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          499.366667,
+          515.933333
+        ]
+      ]
+    },
+    {
+      "id": 44,
+      "start": 515.933333,
+      "end": 526.266667,
+      "duration": 10.333334,
+      "safe_start": 516.283333,
+      "safe_end": 525.916667,
+      "usable_duration": 9.633334,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          515.933333,
+          519.166667
+        ],
+        [
+          519.166667,
+          526.266667
+        ]
+      ]
+    },
+    {
+      "id": 45,
+      "start": 526.266667,
+      "end": 539.3,
+      "duration": 13.033333,
+      "safe_start": 526.616667,
+      "safe_end": 538.95,
+      "usable_duration": 12.333333,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          526.266667,
+          529.8
+        ],
+        [
+          529.8,
+          532.033333
+        ],
+        [
+          532.033333,
+          539.3
+        ]
+      ]
+    },
+    {
+      "id": 46,
+      "start": 539.3,
+      "end": 557.9,
+      "duration": 18.6,
+      "safe_start": 539.65,
+      "safe_end": 557.55,
+      "usable_duration": 17.9,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          539.3,
+          557.9
+        ]
+      ]
+    },
+    {
+      "id": 47,
+      "start": 557.9,
+      "end": 570.2,
+      "duration": 12.3,
+      "safe_start": 558.25,
+      "safe_end": 569.85,
+      "usable_duration": 11.6,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          557.9,
+          565.5
+        ],
+        [
+          565.5,
+          570.2
+        ]
+      ]
+    },
+    {
+      "id": 48,
+      "start": 570.2,
+      "end": 581.9,
+      "duration": 11.7,
+      "safe_start": 570.55,
+      "safe_end": 581.55,
+      "usable_duration": 11.0,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          570.2,
+          571.966667
+        ],
+        [
+          571.966667,
+          574.966667
+        ],
+        [
+          574.966667,
+          581.9
+        ]
+      ]
+    },
+    {
+      "id": 49,
+      "start": 581.9,
+      "end": 593.766667,
+      "duration": 11.866667,
+      "safe_start": 582.25,
+      "safe_end": 593.416667,
+      "usable_duration": 11.166667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          581.9,
+          593.766667
+        ]
+      ]
+    },
+    {
+      "id": 50,
+      "start": 593.766667,
+      "end": 601.3,
+      "duration": 7.533333,
+      "safe_start": 594.116667,
+      "safe_end": 600.95,
+      "usable_duration": 6.833333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          593.766667,
+          601.3
+        ]
+      ]
+    },
+    {
+      "id": 51,
+      "start": 601.3,
+      "end": 611.833333,
+      "duration": 10.533333,
+      "safe_start": 601.65,
+      "safe_end": 611.483333,
+      "usable_duration": 9.833333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          601.3,
+          611.833333
+        ]
+      ]
+    },
+    {
+      "id": 52,
+      "start": 611.833333,
+      "end": 622.0,
+      "duration": 10.166667,
+      "safe_start": 612.183333,
+      "safe_end": 621.65,
+      "usable_duration": 9.466667,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          611.833333,
+          615.5
+        ],
+        [
+          615.5,
+          622.0
+        ]
+      ]
+    },
+    {
+      "id": 53,
+      "start": 622.0,
+      "end": 634.133333,
+      "duration": 12.133333,
+      "safe_start": 622.35,
+      "safe_end": 633.783333,
+      "usable_duration": 11.433333,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          622.0,
+          628.933333
+        ],
+        [
+          628.933333,
+          634.133333
+        ]
+      ]
+    },
+    {
+      "id": 54,
+      "start": 634.133333,
+      "end": 642.366667,
+      "duration": 8.233334,
+      "safe_start": 634.483333,
+      "safe_end": 642.016667,
+      "usable_duration": 7.533334,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          634.133333,
+          642.366667
+        ]
+      ]
+    },
+    {
+      "id": 55,
+      "start": 642.366667,
+      "end": 656.333333,
+      "duration": 13.966666,
+      "safe_start": 642.716667,
+      "safe_end": 655.983333,
+      "usable_duration": 13.266666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          642.366667,
+          656.333333
+        ]
+      ]
+    },
+    {
+      "id": 56,
+      "start": 656.333333,
+      "end": 691.333333,
+      "duration": 35.0,
+      "safe_start": 656.683333,
+      "safe_end": 690.983333,
+      "usable_duration": 34.3,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          656.333333,
+          691.333333
+        ]
+      ]
+    },
+    {
+      "id": 57,
+      "start": 691.333333,
+      "end": 724.133333,
+      "duration": 32.8,
+      "safe_start": 691.683333,
+      "safe_end": 723.783333,
+      "usable_duration": 32.1,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          691.333333,
+          724.133333
+        ]
+      ]
+    },
+    {
+      "id": 58,
+      "start": 724.133333,
+      "end": 736.933333,
+      "duration": 12.8,
+      "safe_start": 724.483333,
+      "safe_end": 736.583333,
+      "usable_duration": 12.1,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          724.133333,
+          736.933333
+        ]
+      ]
+    },
+    {
+      "id": 59,
+      "start": 736.933333,
+      "end": 747.333333,
+      "duration": 10.4,
+      "safe_start": 737.283333,
+      "safe_end": 746.983333,
+      "usable_duration": 9.7,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          736.933333,
+          739.8
+        ],
+        [
+          739.8,
+          745.466667
+        ],
+        [
+          745.466667,
+          747.333333
+        ]
+      ]
+    },
+    {
+      "id": 60,
+      "start": 747.333333,
+      "end": 750.766667,
+      "duration": 3.433334,
+      "safe_start": 747.683333,
+      "safe_end": 750.416667,
+      "usable_duration": 2.733334,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          747.333333,
+          749.3
+        ],
+        [
+          749.3,
+          750.766667
+        ]
+      ]
+    },
+    {
+      "id": 61,
+      "start": 750.766667,
+      "end": 763.833333,
+      "duration": 13.066666,
+      "safe_start": 751.116667,
+      "safe_end": 763.483333,
+      "usable_duration": 12.366666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          750.766667,
+          763.833333
+        ]
+      ]
+    },
+    {
+      "id": 62,
+      "start": 763.833333,
+      "end": 778.333333,
+      "duration": 14.5,
+      "safe_start": 764.183333,
+      "safe_end": 777.983333,
+      "usable_duration": 13.8,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          763.833333,
+          778.333333
+        ]
+      ]
+    },
+    {
+      "id": 63,
+      "start": 778.333333,
+      "end": 800.0,
+      "duration": 21.666667,
+      "safe_start": 778.683333,
+      "safe_end": 799.65,
+      "usable_duration": 20.966667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          778.333333,
+          800.0
+        ]
+      ]
+    },
+    {
+      "id": 64,
+      "start": 800.0,
+      "end": 805.066667,
+      "duration": 5.066667,
+      "safe_start": 800.35,
+      "safe_end": 804.716667,
+      "usable_duration": 4.366667,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          800.0,
+          802.966667
+        ],
+        [
+          802.966667,
+          803.766667
+        ],
+        [
+          803.766667,
+          805.066667
+        ]
+      ]
+    },
+    {
+      "id": 65,
+      "start": 805.066667,
+      "end": 830.666667,
+      "duration": 25.6,
+      "safe_start": 805.416667,
+      "safe_end": 830.316667,
+      "usable_duration": 24.9,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          805.066667,
+          830.666667
+        ]
+      ]
+    },
+    {
+      "id": 66,
+      "start": 830.666667,
+      "end": 862.633333,
+      "duration": 31.966666,
+      "safe_start": 831.016667,
+      "safe_end": 862.283333,
+      "usable_duration": 31.266666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          830.666667,
+          862.633333
+        ]
+      ]
+    },
+    {
+      "id": 67,
+      "start": 862.633333,
+      "end": 872.933333,
+      "duration": 10.3,
+      "safe_start": 862.983333,
+      "safe_end": 872.583333,
+      "usable_duration": 9.6,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          862.633333,
+          868.566667
+        ],
+        [
+          868.566667,
+          872.933333
+        ]
+      ]
+    },
+    {
+      "id": 68,
+      "start": 872.933333,
+      "end": 884.233333,
+      "duration": 11.3,
+      "safe_start": 873.283333,
+      "safe_end": 883.883333,
+      "usable_duration": 10.6,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          872.933333,
+          880.633333
+        ],
+        [
+          880.633333,
+          882.333333
+        ],
+        [
+          882.333333,
+          884.233333
+        ]
+      ]
+    },
+    {
+      "id": 69,
+      "start": 884.233333,
+      "end": 895.466667,
+      "duration": 11.233334,
+      "safe_start": 884.583333,
+      "safe_end": 895.116667,
+      "usable_duration": 10.533334,
+      "shot_count": 4,
+      "sub_shots": [
+        [
+          884.233333,
+          886.833333
+        ],
+        [
+          886.833333,
+          889.266667
+        ],
+        [
+          889.266667,
+          890.6
+        ],
+        [
+          890.6,
+          895.466667
+        ]
+      ]
+    },
+    {
+      "id": 70,
+      "start": 895.466667,
+      "end": 906.333333,
+      "duration": 10.866666,
+      "safe_start": 895.816667,
+      "safe_end": 905.983333,
+      "usable_duration": 10.166666,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          895.466667,
+          904.133333
+        ],
+        [
+          904.133333,
+          906.333333
+        ]
+      ]
+    },
+    {
+      "id": 71,
+      "start": 906.333333,
+      "end": 924.433333,
+      "duration": 18.1,
+      "safe_start": 906.683333,
+      "safe_end": 924.083333,
+      "usable_duration": 17.4,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          906.333333,
+          924.433333
+        ]
+      ]
+    },
+    {
+      "id": 72,
+      "start": 924.433333,
+      "end": 930.833333,
+      "duration": 6.4,
+      "safe_start": 924.783333,
+      "safe_end": 930.483333,
+      "usable_duration": 5.7,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          924.433333,
+          926.733333
+        ],
+        [
+          926.733333,
+          930.833333
+        ]
+      ]
+    },
+    {
+      "id": 73,
+      "start": 930.833333,
+      "end": 942.266667,
+      "duration": 11.433334,
+      "safe_start": 931.183333,
+      "safe_end": 941.916667,
+      "usable_duration": 10.733334,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          930.833333,
+          942.266667
+        ]
+      ]
+    },
+    {
+      "id": 74,
+      "start": 942.266667,
+      "end": 962.366667,
+      "duration": 20.1,
+      "safe_start": 942.616667,
+      "safe_end": 962.016667,
+      "usable_duration": 19.4,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          942.266667,
+          962.366667
+        ]
+      ]
+    },
+    {
+      "id": 75,
+      "start": 962.366667,
+      "end": 974.366667,
+      "duration": 12.0,
+      "safe_start": 962.716667,
+      "safe_end": 974.016667,
+      "usable_duration": 11.3,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          962.366667,
+          968.133333
+        ],
+        [
+          968.133333,
+          971.933333
+        ],
+        [
+          971.933333,
+          974.366667
+        ]
+      ]
+    },
+    {
+      "id": 76,
+      "start": 974.366667,
+      "end": 987.166667,
+      "duration": 12.8,
+      "safe_start": 974.716667,
+      "safe_end": 986.816667,
+      "usable_duration": 12.1,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          974.366667,
+          987.166667
+        ]
+      ]
+    },
+    {
+      "id": 77,
+      "start": 987.166667,
+      "end": 993.966667,
+      "duration": 6.8,
+      "safe_start": 987.516667,
+      "safe_end": 993.616667,
+      "usable_duration": 6.1,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          987.166667,
+          993.966667
+        ]
+      ]
+    },
+    {
+      "id": 78,
+      "start": 993.966667,
+      "end": 1004.5,
+      "duration": 10.533333,
+      "safe_start": 994.316667,
+      "safe_end": 1004.15,
+      "usable_duration": 9.833333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          993.966667,
+          1004.5
+        ]
+      ]
+    },
+    {
+      "id": 79,
+      "start": 1004.5,
+      "end": 1018.466667,
+      "duration": 13.966667,
+      "safe_start": 1004.85,
+      "safe_end": 1018.116667,
+      "usable_duration": 13.266667,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          1004.5,
+          1006.633333
+        ],
+        [
+          1006.633333,
+          1009.7
+        ],
+        [
+          1009.7,
+          1018.466667
+        ]
+      ]
+    },
+    {
+      "id": 80,
+      "start": 1018.466667,
+      "end": 1040.333333,
+      "duration": 21.866666,
+      "safe_start": 1018.816667,
+      "safe_end": 1039.983333,
+      "usable_duration": 21.166666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1018.466667,
+          1040.333333
+        ]
+      ]
+    },
+    {
+      "id": 81,
+      "start": 1040.333333,
+      "end": 1048.266667,
+      "duration": 7.933334,
+      "safe_start": 1040.683333,
+      "safe_end": 1047.916667,
+      "usable_duration": 7.233334,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          1040.333333,
+          1041.9
+        ],
+        [
+          1041.9,
+          1048.266667
+        ]
+      ]
+    },
+    {
+      "id": 82,
+      "start": 1048.266667,
+      "end": 1057.6,
+      "duration": 9.333333,
+      "safe_start": 1048.616667,
+      "safe_end": 1057.25,
+      "usable_duration": 8.633333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1048.266667,
+          1057.6
+        ]
+      ]
+    },
+    {
+      "id": 83,
+      "start": 1057.6,
+      "end": 1061.066667,
+      "duration": 3.466667,
+      "safe_start": 1057.95,
+      "safe_end": 1060.716667,
+      "usable_duration": 2.766667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1057.6,
+          1061.066667
+        ]
+      ]
+    },
+    {
+      "id": 84,
+      "start": 1061.066667,
+      "end": 1076.833333,
+      "duration": 15.766666,
+      "safe_start": 1061.416667,
+      "safe_end": 1076.483333,
+      "usable_duration": 15.066666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1061.066667,
+          1076.833333
+        ]
+      ]
+    },
+    {
+      "id": 85,
+      "start": 1076.833333,
+      "end": 1087.1,
+      "duration": 10.266667,
+      "safe_start": 1077.183333,
+      "safe_end": 1086.75,
+      "usable_duration": 9.566667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1076.833333,
+          1087.1
+        ]
+      ]
+    },
+    {
+      "id": 86,
+      "start": 1087.1,
+      "end": 1099.5,
+      "duration": 12.4,
+      "safe_start": 1087.45,
+      "safe_end": 1099.15,
+      "usable_duration": 11.7,
+      "shot_count": 3,
+      "sub_shots": [
+        [
+          1087.1,
+          1090.333333
+        ],
+        [
+          1090.333333,
+          1091.933333
+        ],
+        [
+          1091.933333,
+          1099.5
+        ]
+      ]
+    },
+    {
+      "id": 87,
+      "start": 1099.5,
+      "end": 1113.8,
+      "duration": 14.3,
+      "safe_start": 1099.85,
+      "safe_end": 1113.45,
+      "usable_duration": 13.6,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          1099.5,
+          1101.766667
+        ],
+        [
+          1101.766667,
+          1113.8
+        ]
+      ]
+    },
+    {
+      "id": 88,
+      "start": 1113.8,
+      "end": 1122.733333,
+      "duration": 8.933333,
+      "safe_start": 1114.15,
+      "safe_end": 1122.383333,
+      "usable_duration": 8.233333,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          1113.8,
+          1120.133333
+        ],
+        [
+          1120.133333,
+          1122.733333
+        ]
+      ]
+    },
+    {
+      "id": 89,
+      "start": 1122.733333,
+      "end": 1130.6,
+      "duration": 7.866667,
+      "safe_start": 1123.083333,
+      "safe_end": 1130.25,
+      "usable_duration": 7.166667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1122.733333,
+          1130.6
+        ]
+      ]
+    },
+    {
+      "id": 90,
+      "start": 1130.6,
+      "end": 1145.433333,
+      "duration": 14.833333,
+      "safe_start": 1130.95,
+      "safe_end": 1145.083333,
+      "usable_duration": 14.133333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1130.6,
+          1145.433333
+        ]
+      ]
+    },
+    {
+      "id": 91,
+      "start": 1145.433333,
+      "end": 1156.166667,
+      "duration": 10.733334,
+      "safe_start": 1145.783333,
+      "safe_end": 1155.816667,
+      "usable_duration": 10.033334,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          1145.433333,
+          1153.766667
+        ],
+        [
+          1153.766667,
+          1156.166667
+        ]
+      ]
+    },
+    {
+      "id": 92,
+      "start": 1156.166667,
+      "end": 1163.566667,
+      "duration": 7.4,
+      "safe_start": 1156.516667,
+      "safe_end": 1163.216667,
+      "usable_duration": 6.7,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1156.166667,
+          1163.566667
+        ]
+      ]
+    },
+    {
+      "id": 93,
+      "start": 1163.566667,
+      "end": 1180.5,
+      "duration": 16.933333,
+      "safe_start": 1163.916667,
+      "safe_end": 1180.15,
+      "usable_duration": 16.233333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1163.566667,
+          1180.5
+        ]
+      ]
+    },
+    {
+      "id": 94,
+      "start": 1180.5,
+      "end": 1189.833333,
+      "duration": 9.333333,
+      "safe_start": 1180.85,
+      "safe_end": 1189.483333,
+      "usable_duration": 8.633333,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1180.5,
+          1189.833333
+        ]
+      ]
+    },
+    {
+      "id": 95,
+      "start": 1189.833333,
+      "end": 1197.6,
+      "duration": 7.766667,
+      "safe_start": 1190.183333,
+      "safe_end": 1197.25,
+      "usable_duration": 7.066667,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          1189.833333,
+          1192.7
+        ],
+        [
+          1192.7,
+          1197.6
+        ]
+      ]
+    },
+    {
+      "id": 96,
+      "start": 1197.6,
+      "end": 1204.766667,
+      "duration": 7.166667,
+      "safe_start": 1197.95,
+      "safe_end": 1204.416667,
+      "usable_duration": 6.466667,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1197.6,
+          1204.766667
+        ]
+      ]
+    },
+    {
+      "id": 97,
+      "start": 1204.766667,
+      "end": 1215.366667,
+      "duration": 10.6,
+      "safe_start": 1205.116667,
+      "safe_end": 1215.016667,
+      "usable_duration": 9.9,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1204.766667,
+          1215.366667
+        ]
+      ]
+    },
+    {
+      "id": 98,
+      "start": 1215.366667,
+      "end": 1227.566667,
+      "duration": 12.2,
+      "safe_start": 1215.716667,
+      "safe_end": 1227.216667,
+      "usable_duration": 11.5,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1215.366667,
+          1227.566667
+        ]
+      ]
+    },
+    {
+      "id": 99,
+      "start": 1227.566667,
+      "end": 1235.466667,
+      "duration": 7.9,
+      "safe_start": 1227.916667,
+      "safe_end": 1235.116667,
+      "usable_duration": 7.2,
+      "shot_count": 2,
+      "sub_shots": [
+        [
+          1227.566667,
+          1228.866667
+        ],
+        [
+          1228.866667,
+          1235.466667
+        ]
+      ]
+    },
+    {
+      "id": 100,
+      "start": 1235.466667,
+      "end": 1241.333333,
+      "duration": 5.866666,
+      "safe_start": 1235.816667,
+      "safe_end": 1240.983333,
+      "usable_duration": 5.166666,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1235.466667,
+          1241.333333
+        ]
+      ]
+    },
+    {
+      "id": 101,
+      "start": 1241.333333,
+      "end": 1262.266667,
+      "duration": 20.933334,
+      "safe_start": 1241.683333,
+      "safe_end": 1262.266667,
+      "usable_duration": 20.583334,
+      "shot_count": 1,
+      "sub_shots": [
+        [
+          1241.333333,
+          1262.266667
+        ]
+      ]
+    }
+  ]
+}

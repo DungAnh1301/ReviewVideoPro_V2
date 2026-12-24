@@ -1,0 +1,184 @@
+"""Offline checks for exact API Sheet selection at the HTTP boundary."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+from PIL import Image
+
+from review_engine import api_transport as api
+
+
+def reply(data=None, status=200, mime="application/json"):
+    response = requests.Response()
+    response.status_code = status
+    response.headers["Content-Type"] = mime
+    response._content = (data if isinstance(data, str) else json.dumps(data)).encode()
+    response._content_consumed = True
+    return response
+
+
+class ApiTransportTest(unittest.TestCase):
+    def setUp(self):
+        self.entry = {"name": "Selected", "id": "second", "provider": "custom",
+                      "url": "https://relay.test", "api": "fake-secret-2", "model": "model-2"}
+        self.post = self.enterContext(patch.object(api.requests, "post"))
+        self.cancel = self.enterContext(patch.object(api.cancel_manager, "check_cancelled"))
+
+    def test_chat_uses_exact_key_and_model_once(self):
+        self.post.return_value = reply({"choices": [{"message": {"content": " Answer "}}]})
+        result = api.call_api_entry(self.entry, "Question", system_prompt="System")
+        self.assertEqual(result, "Answer")
+        self.post.assert_called_once()
+        args, kw = self.post.call_args
+        self.assertEqual(args, ("https://relay.test/v1/chat/completions",))
+        self.assertEqual(kw["headers"]["Authorization"], "Bearer fake-secret-2")
+        self.assertFalse(kw["allow_redirects"])
+        self.assertEqual(kw["json"], {"model": "model-2", "messages": [
+            {"role": "system", "content": "System"}, {"role": "user", "content": "Question"}]})
+
+    def test_catalog_uses_get_only_same_host_and_exact_key(self):
+        for path in ("", "/v1/", "/v1/chat/completions", "/v1/responses"):
+            with patch.object(api.requests, "get", return_value=reply({"data": [
+                    {"id": "sol"}, {"id": "astra"}, {"id": "sol"}, {"id": "bad,model"},
+                    {"id": self.entry["api"]}]})) as get:
+                self.assertEqual(api.fetch_api_models(self.entry["url"] + path, self.entry["api"]), ["sol", "astra"])
+                get.assert_called_once()
+                self.assertEqual(get.call_args.args[0], "https://relay.test/v1/models")
+                self.assertFalse(get.call_args.kwargs["allow_redirects"])
+                self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer fake-secret-2")
+        self.post.assert_not_called()
+
+    def test_messages_catalog_and_no_redirect_or_secret_exposure(self):
+        with patch.object(api.requests, "get", return_value=reply(self.entry["api"], status=302)) as get:
+            with self.assertRaisesRegex(RuntimeError, "302") as error:
+                api.fetch_api_models("https://relay.test/v1/messages", self.entry["api"])
+            self.assertNotIn(self.entry["api"], str(error.exception))
+            self.assertEqual(get.call_args.kwargs["headers"]["x-api-key"], self.entry["api"])
+            get.assert_called_once()
+        self.post.assert_not_called()
+
+    def test_local_netrc_cannot_override_selected_key(self):
+        self.post.side_effect = lambda url, **kw: requests.request("POST", url, **kw)
+        with patch("requests.sessions.get_netrc_auth", return_value=("local", "other")), \
+                patch("requests.sessions.Session.send", return_value=reply({"output_text": "OK"})) as send:
+            api.call_api_entry(self.entry, "Question")
+        self.assertEqual(send.call_args.args[0].headers["Authorization"], "Bearer fake-secret-2")
+
+    def test_agentrouter_default_protocol_follows_model(self):
+        for model, endpoint in [("deepseek-v4.1-flash", "chat/completions"), ("gpt-example", "responses")]:
+            with self.subTest(model=model):
+                self.post.return_value = reply({"output_text": "done"})
+                entry = dict(self.entry, provider="agentrouter", url="https://agentrouter.org/v1/", model=model)
+                api.call_api_entry(entry, "Question", ["data:image/jpeg;base64,YWJj"])
+                self.assertEqual(self.post.call_args.args[0], "https://agentrouter.org/v1/" + endpoint)
+                body = self.post.call_args.kwargs["json"]
+                self.assertEqual(body["model"], model)
+                self.assertIn("data:image/jpeg;base64,YWJj", json.dumps(body))
+
+    def test_xingchi_stream_exact_model_and_vision(self):
+        entry = dict(self.entry, provider="xingchi", url="https://api.xingchiapi.com/v1", model="gpt-6.1-sol")
+        self.post.return_value = reply(
+            'data: {"type":"response.output_text.delta","delta":"OK"}\n'
+            'data: {"type":"response.completed","response":{"output_text":"OK"}}\n',
+            mime="text/event-stream",
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            for i in range(10):
+                Image.new("RGB", (4, 4), (i * 20, 0, 0)).save(Path(folder) / f"shot_sheet_{i}.jpg")
+            Path(folder, "shot_timeline.txt").write_text("Timeline", encoding="utf-8")
+            result = api.call_api_entry(entry, "Question", folder, system_prompt="System")
+        self.assertEqual(result, "OK")
+        self.post.assert_called_once()
+        args, kw = self.post.call_args
+        self.assertEqual(args[0], "https://api.xingchiapi.com/v1/responses")
+        body = kw["json"]
+        self.assertTrue(kw["stream"] and body["stream"])
+        self.assertFalse(body["store"])
+        self.assertEqual(body["model"], "gpt-6.1-sol")
+        self.assertEqual(body["instructions"], "System")
+        parts = body["input"][0]["content"]
+        self.assertEqual(len(parts), 7)
+        self.assertTrue(all(part["image_url"].startswith("data:image/jpeg;base64,") for part in parts[:-1]))
+        self.assertIn("Timeline", parts[-1]["text"])
+
+    def test_explicit_messages_endpoint_overrides_provider_default(self):
+        entry = dict(self.entry, url="https://relay.test/custom/v1/messages", provider="xingchi")
+        self.post.return_value = reply({"content": [{"type": "text", "text": "Answer"}]})
+        result = api.call_api_entry(entry, "Question", ["data:image/png;base64,YWJj"], system_prompt="System")
+        self.assertEqual(result, "Answer")
+        args, kw = self.post.call_args
+        self.assertEqual(args[0], entry["url"])
+        self.assertNotIn("Authorization", kw["headers"])
+        self.assertEqual(kw["headers"]["x-api-key"], entry["api"])
+        self.assertEqual(kw["json"]["system"], "System")
+        image = kw["json"]["messages"][0]["content"][0]
+        self.assertEqual(image["source"], {"type": "base64", "media_type": "image/png", "data": "YWJj"})
+
+    def test_missing_route_retries_protocol_on_same_host_only(self):
+        self.post.side_effect = [reply("Not Found", 404), reply({"output": [
+            {"content": [{"type": "output_text", "text": "Answer"}]}]})]
+        self.assertEqual(api.call_api_entry(self.entry, "Question"), "Answer")
+        self.assertEqual([c.args[0] for c in self.post.call_args_list], [
+            "https://relay.test/v1/chat/completions", "https://relay.test/v1/responses"])
+        for call in self.post.call_args_list:
+            self.assertEqual(call.kwargs["json"]["model"], self.entry["model"])
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer fake-secret-2")
+
+    def test_explicit_endpoint_disables_protocol_retry(self):
+        entry = dict(self.entry, url="https://relay.test/custom/responses")
+        self.post.return_value = reply("Not Found", 404)
+        with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+            api.call_api_entry(entry, "Question")
+        self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.args[0], entry["url"])
+
+    def test_failures_do_not_retry_or_expose_key(self):
+        for status in (307, 400, 401, 403, 404, 429, 503):
+            with self.subTest(status=status):
+                self.post.reset_mock()
+                self.post.return_value = reply("model_not_found fake-secret-2", status)
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}") as err:
+                    api.call_api_entry(self.entry, "Question")
+                self.post.assert_called_once()
+                self.assertNotIn(self.entry["api"], str(err.exception))
+
+    def test_network_errors_do_not_expose_key(self):
+        self.post.side_effect = requests.ConnectionError(self.entry["api"])
+        with self.assertRaises(RuntimeError) as err:
+            api.call_api_entry(self.entry, "Question")
+        self.assertNotIn(self.entry["api"], str(err.exception))
+        self.post.assert_called_once()
+
+    def test_rejects_bad_urls_before_sending_key(self):
+        for url in ("http://relay.test", "https://token@relay.test", "https://relay.test/?token=abc"):
+            with self.assertRaises(RuntimeError):
+                api.call_api_entry(dict(self.entry, url=url), "Question")
+        self.post.assert_not_called()
+
+    def test_empty_failed_and_partial_responses_are_errors(self):
+        for response in (reply({}), reply({"error": {"message": "fake-secret-2"}}),
+                         reply('data: {"type":"response.output_text.delta","delta":"part"}\n',
+                               mime="text/event-stream")):
+            self.post.return_value = response
+            with self.assertRaises(RuntimeError) as err:
+                api.call_api_entry(self.entry, "Question")
+            self.assertNotIn(self.entry["api"], str(err.exception))
+
+    def test_cancel_stops_job_but_not_manual_gui_test(self):
+        self.cancel.side_effect = InterruptedError("Stopped")
+        with self.assertRaises(InterruptedError):
+            api.call_api_entry(self.entry, "Question")
+        self.post.assert_not_called()
+        self.post.return_value = reply({"output_text": "remote reply with fake-secret-2"})
+        self.assertEqual(api.test_api_entry(self.entry), "OK")
+        self.post.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

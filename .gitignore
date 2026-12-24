@@ -1,0 +1,48 @@
+# Local secrets / configuration
+config.json
+config.json.*
+version.json
+.env
+.env.*
+*.pem
+*.key
+
+# User data, cookies, databases and runtime state
+data/*
+!data/__init__.py
+!data/bkt_db.py
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.log
+youtube_cookies.txt
+published_titles_history.json
+
+# Generated media, temporary files and build outputs
+temp/
+output/
+output_v2/
+build_v2/
+system_data/
+ReviewVideoPro_V2.exe
+dist/
+build/
+*.spec
+
+# Python caches / virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local / personal notes
+hardware_profile.json
+PLAN_*.md
+
+# IDE / OS files
+.idea/
+.vscode/
+desktop.ini
+Thumbs.db
