@@ -242,6 +242,11 @@ def _clean_stage_after_test(stage: Path) -> None:
             (stage / name).unlink()
         except OSError:
             pass
+    for cache_profile in (stage / "core" / "hardware_profile.json", stage / "hardware_profile.json"):
+        try:
+            cache_profile.unlink()
+        except OSError:
+            pass
     for name in ("temp", "output", "output_v2", "update_download", "update_backup", "update_success.json"):
         target = stage / name
         if target.is_dir():
@@ -284,6 +289,8 @@ def _bundle_included(rel: Path) -> bool:
         return False
     first = parts[0]
     posix = rel.as_posix()
+    if rel.name.lower() == "hardware_profile.json":
+        return False
     if first == "config.json":
         return False
     if first == "data":
