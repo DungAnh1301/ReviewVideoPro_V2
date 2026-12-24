@@ -34,6 +34,12 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
 FALLBACK_ORDER: tuple[str, ...] = ("agentrouter", "xingchi", "agy")
 
 DEFAULT_PROBE_TIMEOUT = 40.0
+POOL_TEXT_PROBE_TIMEOUT = 15.0
+POOL_VISION_PROBE_TIMEOUT = 10.0
+_VISION_PROBE_IMAGE = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAI0lEQVR4nGM8ISfHQApgIkk1w6gG4gATkergYFQDMYDkUAIATx8BJM/4Cn4AAAAASUVORK5CYII="
+)
 CACHE_TTL_SEC = 300.0
 
 _KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
@@ -67,6 +73,13 @@ def pool_entry(provider: str, cfg: dict[str, Any]) -> dict[str, Any] | None:
 
 def _capabilities(provider: str) -> tuple[str, ...]:
     return ("text", "vision") if provider.startswith("pool:") else CAPABILITIES.get(provider, ())
+
+
+def _caps_for(provider: str, result: "ProbeResult | None" = None) -> tuple[str, ...]:
+    """A probed result can narrow capabilities (e.g. TEXT-only relay)."""
+    if result is not None and result.capabilities:
+        return result.capabilities
+    return _capabilities(provider)
 
 
 def provider_label(provider: str, cfg: dict[str, Any] | None = None) -> str:
@@ -496,10 +509,7 @@ def _probe_agentrouter(cfg: dict[str, Any], timeout: float) -> ProbeResult:
 
     prompt = 'Reply with ONLY valid JSON, no explanation: {"ok": true}'
     # Ảnh PNG 16×16 đỏ: probe thật khả năng nhận ảnh (Vision) của AgentRouter, không chỉ text.
-    probe_img_uri = (
-        "data:image/png;base64,"
-        "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAI0lEQVR4nGM8ISfHQApgIkk1w6gG4gATkergYFQDMYDkUAIATx8BJM/4Cn4AAAAASUVORK5CYII="
-    )
+    probe_img_uri = _VISION_PROBE_IMAGE
     is_chat = "deepseek" in model.lower()
     if is_chat:
         url = f"{base_url}/chat/completions"
@@ -793,14 +803,35 @@ def _probe_provider_raw(provider: str, cfg: dict[str, Any], timeout: float, incl
             return ProbeResult(provider, False, "skip", error_code="missing_entry",
                                detail="API đã chọn bị tắt hoặc không còn trong Sheet.")
         started = time.perf_counter()
+        text_timeout = max(4.0, min(float(timeout), POOL_TEXT_PROBE_TIMEOUT))
         try:
-            call_api_entry(entry, "Reply with only OK.", timeout=timeout, _probe=True)
-            return ProbeResult(provider, True, "ok", model=entry["model"], detail="OK",
-                               latency_ms=int(1000 * (time.perf_counter() - started)))
+            call_api_entry(entry, "Reply with only OK.", timeout=text_timeout, _probe=True)
         except RuntimeError as exc:
             return ProbeResult(provider, False, "fail", model=entry["model"], error_code="api_error",
                                detail=_one_line(str(exc).replace(entry["api"], "***"), 160),
                                latency_ms=int(1000 * (time.perf_counter() - started)))
+        # Text OK is not enough for a VISION route: some relays accept text but hang or
+        # fail on images (a6api gpt-6.2-sol returns upstream_unavailable / timeout).
+        vision_timeout = max(4.0, min(POOL_VISION_PROBE_TIMEOUT, float(timeout) - 2.0))
+        try:
+            call_api_entry(
+                entry, "Reply with only OK.", images=[_VISION_PROBE_IMAGE],
+                timeout=vision_timeout, _probe=True,
+            )
+            return ProbeResult(
+                provider, True, "ok", model=entry["model"], detail="OK · TEXT + VISION",
+                latency_ms=int(1000 * (time.perf_counter() - started)),
+                capabilities=("text", "vision"),
+            )
+        except RuntimeError as exc:
+            reason = _one_line(_redact(str(exc).replace(entry["api"], "***")), 110)
+            return ProbeResult(
+                provider, True, "warn", model=entry["model"],
+                detail=f"TEXT OK · VISION lỗi ({reason})",
+                error_code="vision_unavailable",
+                latency_ms=int(1000 * (time.perf_counter() - started)),
+                capabilities=("text",),
+            )
     if provider == "agy":
         return _probe_agy(cfg, timeout, include_quota=include_quota)
     if provider == "agentrouter":
@@ -894,11 +925,14 @@ class RouteSession:
     created_at: float = field(default_factory=time.time)
     config_sig: str = ""
     labels: dict[str, str] = field(default_factory=dict)
+    require_vision: bool = True
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     @property
     def ok(self) -> bool:
-        return bool(self.routes.get("text")) and bool(self.routes.get("vision"))
+        return bool(self.routes.get("text")) and (
+            not self.require_vision or bool(self.routes.get("vision"))
+        )
 
     @property
     def text_provider(self) -> str:
@@ -937,9 +971,9 @@ class RouteSession:
                     for p in self.order:
                         if p == provider or p in self.failed:
                             continue
-                        if cap not in _capabilities(p):
-                            continue
                         r = self.results.get(p)
+                        if cap not in _caps_for(p, r):
+                            continue
                         # Untested backups get their first real request only after failure.
                         if r is None or r.ok:
                             nxt = p
@@ -1006,9 +1040,9 @@ def _missing_route_error(
         cap_lbl = "TEXT" if cap == "text" else "VISION"
         reasons = []
         for p in results:
-            if cap not in _capabilities(p):
-                continue
             r = results.get(p)
+            if cap not in _caps_for(p, r):
+                continue
             if r is None:
                 reasons.append(f"{provider_label(p, cfg)} ⚪ chưa kiểm tra")
             else:
@@ -1054,6 +1088,8 @@ def plan_routes(
     elif probe:
         from core.cancel_manager import check_cancelled
 
+        have_text = False
+        have_vision = False
         for p in order:
             check_cancelled()
             # Never skip the selected AI because of a failure cached on another job.
@@ -1064,10 +1100,14 @@ def plan_routes(
             check_cancelled()
             checked[p] = result
             if result.ok:
-                break
+                caps = _caps_for(p, result)
+                have_text = have_text or ("text" in caps)
+                have_vision = have_vision or ("vision" in caps)
+                if have_text and (not require_vision or have_vision):
+                    break
 
     def first_for(cap: str) -> str:
-        return next((p for p in order if cap in _capabilities(p) and
+        return next((p for p in order if cap in _caps_for(p, checked.get(p)) and
                      (p not in checked or checked[p].ok)), "")
 
     routes = {cap: first_for(cap) for cap in ("text", "vision")}
@@ -1076,6 +1116,7 @@ def plan_routes(
         primary=primary, strict=strict_mode, order=order, results=checked, routes=routes,
         error=_missing_route_error(cfg, primary, strict_mode, checked, missing) if missing else "",
         config_sig=config_sig, labels={p: provider_label(p, cfg) for p in order},
+        require_vision=require_vision,
     )
 
 

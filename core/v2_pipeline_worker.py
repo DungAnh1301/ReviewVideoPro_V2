@@ -32,7 +32,10 @@ def _safe_slug(text: str, max_len: int = 44) -> str:
     return (s[:max_len] or "video").strip("_")
 
 
-def preflight_ai_route_for_job(pipe: Any, ai_backend: str, log_line: Any = None, force: bool = True):
+def preflight_ai_route_for_job(
+    pipe: Any, ai_backend: str, log_line: Any = None, force: bool = True,
+    require_vision: bool = True,
+):
     """Kiểm tra AI thật đầu job, chọn route TEXT/VISION và khóa cho cả job.
 
     - Auto: chỉ thử AI tiếp theo nếu AI đang chọn lỗi. Job mới thử lại từ đầu.
@@ -42,7 +45,7 @@ def preflight_ai_route_for_job(pipe: Any, ai_backend: str, log_line: Any = None,
     emit = log_line if callable(log_line) else (lambda *_a, **_k: None)
     llm = getattr(pipe, "llm", None)
     try:
-        route_session = plan_routes(force=force)
+        route_session = plan_routes(force=force, require_vision=require_vision)
     except InterruptedError:
         raise
     except Exception as pf_exc:
@@ -494,7 +497,10 @@ class V2PipelineWorker(QThread):
                     # 1. AI PREFLIGHT: kiểm tra AI thật trước khi tải/gọi pipeline.
                     # Luôn bắt đầu lại từ AI đã chọn trên GUI cho video mới.
                     ai_backend = self._sync_runtime_ai_config()
-                    preflight_ai_route_for_job(pipe, ai_backend, self.log_line.emit, force=True)
+                    preflight_ai_route_for_job(
+                        pipe, ai_backend, self.log_line.emit, force=True,
+                        require_vision=(wmode != "condense"),
+                    )
                     self.queue_changed.emit()
 
                     # 1. Run core AI ReviewPipeline (passes 100% of V1 Motif settings + Gom cùng kênh!)

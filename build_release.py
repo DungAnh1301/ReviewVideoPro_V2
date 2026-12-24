@@ -52,7 +52,7 @@ INCLUDE_DIRS = [
 EXCLUDE_DIR_NAMES = {
     "__pycache__", ".git", ".pytest_cache", "data", "temp", "output", "output_v2",
     "runtime", "release_out", "build_offline", "build_v2", "build", "dist",
-    "update_backup", "update_download", "system_data", "tests",
+    "update_backup", "update_download", "system_data", "tests", "cache",
 }
 EXCLUDE_FILE_NAMES = {
     "config.json", "config.json.bak", "hardware_profile.json", "youtube_cookies.txt",

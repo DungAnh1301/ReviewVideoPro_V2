@@ -70,7 +70,7 @@ class TestGuiPriority(unittest.TestCase):
         parts = self.post.call_args.kwargs["json"]["messages"][-1]["content"]
         self.assertEqual(parts[0]["type"], "image_url")
         self.job()
-        self.assertEqual(self.keys(), ["Bearer fake-key-B"] * 4)
+        self.assertEqual(self.keys(), ["Bearer fake-key-B"] * 6)
         self.assertTrue(all(c.kwargs["json"]["model"] == "chosen" for c in self.post.call_args_list))
         self.assertNotIn("fake-key", str(session.summary_lines()))
         self.probe_agy.assert_not_called()
@@ -91,15 +91,17 @@ class TestGuiPriority(unittest.TestCase):
         self.assertEqual(self.cfg["ai_backend"], "agy")
 
     def test_preflight_stops_at_first_success_and_runtime_advances_past_failures(self):
-        self.post.side_effect = [response(401), response(), response(503), response(), response()]
+        # Each healthy pool probe checks text then a tiny vision request.
+        self.post.side_effect = [response(401), response(), response(), response(503), response(), response(), response()]
         session = self.job()
         self.probe_agy.assert_not_called()
         self.assertEqual(session.text_provider, "pool:c")
+        self.assertEqual(session.vision_provider, "pool:c")
         self.assertEqual(self.ask(), "OK")
         self.agy.assert_not_called()
         self.assertEqual(session.vision_provider, "pool:a")
         self.assertEqual(self.job().text_provider, "pool:B")
-        self.assertEqual(self.keys(), ["Bearer fake-key-" + x for x in ("B", "c", "c", "a", "B")])
+        self.assertEqual(self.keys(), ["Bearer fake-key-" + x for x in ("B", "c", "c", "c", "a", "B", "B")])
         self.assertEqual(self.cfg["api_pool_selected_id"], "B")
 
     def test_same_key_other_model_then_other_site_then_agy(self):
@@ -120,7 +122,7 @@ class TestGuiPriority(unittest.TestCase):
         self.cfg.update(api_pool_selected_id="missing", codex_api_key="stale-key")
         self.assertEqual(self.job().text_provider, "pool:a")
         self.assertEqual(self.cfg["api_pool_selected_id"], "missing")
-        self.assertEqual(self.keys(), ["Bearer fake-key-a"])
+        self.assertEqual(self.keys(), ["Bearer fake-key-a", "Bearer fake-key-a"])
         self.cfg["ai_fallback_mode"] = "strict"
         with self.assertRaisesRegex(RuntimeError, "Strict"):
             self.job()
@@ -128,11 +130,11 @@ class TestGuiPriority(unittest.TestCase):
 
     def test_strict_never_tries_even_an_equivalent_key(self):
         self.cfg["ai_fallback_mode"] = "strict"
-        self.post.side_effect = [response(), response(429)]
+        self.post.side_effect = [response(), response(), response(429)]
         self.job()
         with self.assertRaisesRegex(RuntimeError, "Strict"):
             self.ask()
-        self.assertEqual(self.keys(), ["Bearer fake-key-B"] * 2)
+        self.assertEqual(self.keys(), ["Bearer fake-key-B"] * 3)
         self.agy.assert_not_called()
         self.probe_agy.assert_not_called()
 
@@ -149,10 +151,10 @@ class TestGuiPriority(unittest.TestCase):
         self.probe_agy.assert_not_called()
 
     def test_previous_failure_cache_cannot_bypass_selection(self):
-        self.post.side_effect = [response(503), response()]
+        self.post.side_effect = [response(503), response(), response()]
         self.assertFalse(pf.probe_provider("pool:B", self.cfg).ok)
         self.assertEqual(pf.plan_routes(self.cfg).text_provider, "pool:B")
-        self.assertEqual(self.keys(), ["Bearer fake-key-B"] * 2)
+        self.assertEqual(self.keys(), ["Bearer fake-key-B"] * 3)
 
     def test_cancel_does_not_switch_provider_or_retry_json(self):
         self.post.side_effect = InterruptedError("stopped")

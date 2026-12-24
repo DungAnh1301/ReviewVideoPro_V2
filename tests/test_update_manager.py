@@ -238,6 +238,7 @@ class PackagingRulesTests(unittest.TestCase):
         self.assertNotIn("config.json", arcs)
         self.assertNotIn("version.json", arcs)
         self.assertFalse(any(arc.startswith("data/bkt_studio.db") for arc in arcs))
+        self.assertFalse(any(arc.startswith("core/cache/") for arc in arcs))
         self.assertFalse(any("youtube_cookies" in arc for arc in arcs))
         self.assertFalse(any(arc.endswith(".log") for arc in arcs))
 

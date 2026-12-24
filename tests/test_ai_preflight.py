@@ -18,6 +18,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -334,6 +336,142 @@ class TestAgentRouterProbe(PreflightTestBase):
         self.assertEqual(res.status, "skip")
         self.assertEqual(res.icon, "⚪")
         self.assertEqual(res.error_code, "no_key")
+
+
+# ===========================================================================
+# API pool / custom relay probe (text + vision)
+# ===========================================================================
+class TestPoolProbe(PreflightTestBase):
+    @staticmethod
+    def _pool_row(rid: str, name: str, key: str | None = None) -> dict:
+        return {
+            "id": rid, "name": name, "api": key or f"fake-pool-key-{rid}",
+            "url": "https://a6api.test/v1", "model": "gpt-6.2-sol",
+            "provider": "custom", "status": "active",
+        }
+
+    def _pool_cfg(self, *rows: dict) -> dict:
+        rows = rows or (self._pool_row("p1", "a6api2"),)
+        return make_cfg(codex_provider="custom", api_pool_selected_id="p1",
+                        api_pool_records=list(rows))
+
+    @staticmethod
+    def _text_response():
+        return FakeResp(200, json_data={"choices": [{"message": {"content": "OK"}}]})
+
+    def test_pool_probe_checks_text_and_vision(self):
+        cfg = self._pool_cfg()
+        with patch("requests.post", side_effect=[self._text_response(), self._text_response()]) as post:
+            res = pf._probe_provider_raw("pool:p1", cfg, timeout=10)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.capabilities, ("text", "vision"))
+        self.assertEqual(post.call_count, 2)
+        text_body = post.call_args_list[0].kwargs["json"]
+        vision_body = post.call_args_list[1].kwargs["json"]
+        self.assertIsInstance(text_body["messages"][-1]["content"], str)
+        parts = vision_body["messages"][-1]["content"]
+        self.assertTrue(any(isinstance(p, dict) and p.get("type") == "image_url" for p in parts))
+        self.assertTrue(any(
+            isinstance(p, dict) and str(p.get("image_url", {}).get("url", "")).startswith("data:image/png;base64,")
+            for p in parts
+        ))
+
+    def test_pool_text_ok_but_vision_timeout_is_text_only_warning(self):
+        cfg = self._pool_cfg()
+        with patch("requests.post", side_effect=[self._text_response(), requests.Timeout("read timed out")]) as post:
+            res = pf._probe_provider_raw("pool:p1", cfg, timeout=40)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, "warn")
+        self.assertEqual(res.icon, "🟡")
+        self.assertEqual(res.capabilities, ("text",))
+        self.assertEqual(res.error_code, "vision_unavailable")
+        self.assertIn("TEXT OK", res.detail)
+        self.assertIn("VISION", res.detail)
+        self.assertIn("Hết thời gian chờ API", res.detail)
+        self.assertEqual(post.call_count, 2)
+        self.assertLessEqual(post.call_args_list[0].kwargs["timeout"][1], pf.POOL_TEXT_PROBE_TIMEOUT)
+        self.assertLessEqual(post.call_args_list[1].kwargs["timeout"][1], pf.POOL_VISION_PROBE_TIMEOUT)
+        self.assertNotIn("fake-pool-key", res.detail)
+
+    def test_pool_text_failure_skips_vision_probe(self):
+        cfg = self._pool_cfg()
+        with patch("requests.post", return_value=FakeResp(401, text="unauthorized")) as post:
+            res = pf._probe_provider_raw("pool:p1", cfg, timeout=10)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error_code, "api_error")
+        self.assertEqual(post.call_count, 1)
+
+    def test_plan_routes_probes_next_pool_for_vision_when_primary_is_text_only(self):
+        cfg = self._pool_cfg(
+            self._pool_row("p1", "a6api2"),
+            self._pool_row("p2", "backup-vision"),
+        )
+        responses = [
+            self._text_response(),            # p1 text OK
+            requests.Timeout("vision hang"),  # p1 vision unavailable
+            self._text_response(),            # p2 text OK
+            self._text_response(),            # p2 vision OK
+        ]
+        with patch("requests.post", side_effect=responses) as post:
+            sess = pf.plan_routes(cfg, force=True)
+        self.assertTrue(sess.ok)
+        self.assertEqual(sess.text_provider, "pool:p1")
+        self.assertEqual(sess.vision_provider, "pool:p2")
+        self.assertEqual(sess.results["pool:p1"].capabilities, ("text",))
+        self.assertEqual(sess.results["pool:p2"].capabilities, ("text", "vision"))
+        self.assertEqual(post.call_count, 4)
+
+    def test_plan_routes_can_require_text_only_for_condense(self):
+        cfg = self._pool_cfg(
+            self._pool_row("p1", "a6api2"),
+            self._pool_row("p2", "backup"),
+        )
+        results = {
+            "pool:p1": pf.ProbeResult(
+                "pool:p1", True, "warn", detail="TEXT OK · VISION lỗi",
+                error_code="vision_unavailable", capabilities=("text",),
+            ),
+            "pool:p2": pf.ProbeResult(
+                "pool:p2", False, "fail", detail="HTTP 503", error_code="api_error",
+                capabilities=("text", "vision"),
+            ),
+            "agy": pf.ProbeResult("agy", False, "fail", detail="quota", capabilities=("text", "vision")),
+        }
+        review = pf.plan_routes(cfg, results=results)
+        self.assertFalse(review.ok)
+        self.assertEqual(review.text_provider, "pool:p1")
+        self.assertEqual(review.vision_provider, "")
+        self.assertIn("Thiếu AI cho VISION", review.error)
+        condense = pf.plan_routes(cfg, results=results, require_vision=False)
+        self.assertTrue(condense.ok)
+        self.assertEqual(condense.text_provider, "pool:p1")
+        self.assertEqual(condense.vision_provider, "")
+
+    def test_mark_failed_respects_text_only_capability(self):
+        cfg = self._pool_cfg(
+            self._pool_row("p1", "a6api2"),
+            self._pool_row("p2", "backup-vision"),
+        )
+        results = {
+            "pool:p1": pf.ProbeResult(
+                "pool:p1", True, "warn", detail="TEXT OK · VISION lỗi",
+                capabilities=("text",),
+            ),
+            "pool:p2": pf.ProbeResult(
+                "pool:p2", True, "ok", detail="OK", capabilities=("text", "vision"),
+            ),
+            "agy": pf.ProbeResult("agy", False, "fail", detail="quota", capabilities=("text", "vision")),
+        }
+        sess = pf.plan_routes(cfg, results=results)
+        self.assertEqual(sess.text_provider, "pool:p1")
+        self.assertEqual(sess.vision_provider, "pool:p2")
+        changes = sess.mark_failed("pool:p1")
+        self.assertEqual(changes, [("text", "pool:p1", "pool:p2")])
+        self.assertEqual(sess.text_provider, "pool:p2")
+        self.assertEqual(sess.vision_provider, "pool:p2")
+        summary = "\n".join(sess.summary_lines())
+        self.assertIn("TEXT OK · VISION lỗi", summary)
 
 
 # ===========================================================================
@@ -1102,6 +1240,18 @@ class TestWorkerPreflight(PreflightTestBase):
         self.assertEqual(pipe.llm.sessions, [(session, "agy")])
         joined = "\n".join(logs)
         self.assertIn("tự chuyển TEXT sang AgentRouter (DeepSeek)", joined)
+
+    def test_preflight_passes_require_vision_to_route_planner(self):
+        cfg = make_cfg(ai_backend="agy", ai_fallback_mode="auto")
+        session = pf.plan_routes(cfg, results=healthy_all(), require_vision=False)
+        pipe = FakePipe()
+        logs = []
+        with patch.object(worker_mod, "plan_routes", return_value=session) as mock_plan:
+            out = worker_mod.preflight_ai_route_for_job(
+                pipe, "codex", logs.append, force=True, require_vision=False,
+            )
+        self.assertIs(out, session)
+        self.assertIs(mock_plan.call_args.kwargs["require_vision"], False)
 
     def test_preflight_exception_falls_back_to_legacy_and_clears_session(self):
         pipe = FakePipe()

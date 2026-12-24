@@ -23,6 +23,7 @@ published_titles_history.json
 temp/
 output/
 output_v2/
+core/cache/
 build_v2/
 build_offline/
 release_out/
