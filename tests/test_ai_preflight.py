@@ -357,7 +357,11 @@ class TestPoolProbe(PreflightTestBase):
 
     @staticmethod
     def _text_response():
-        return FakeResp(200, json_data={"choices": [{"message": {"content": "OK"}}]})
+        return FakeResp(
+            200,
+            json_data={"choices": [{"message": {"content": "OK"}}]},
+            headers={"Content-Type": "application/json"},
+        )
 
     def test_pool_probe_checks_text_and_vision(self):
         cfg = self._pool_cfg()
@@ -369,11 +373,13 @@ class TestPoolProbe(PreflightTestBase):
         self.assertEqual(post.call_count, 2)
         text_body = post.call_args_list[0].kwargs["json"]
         vision_body = post.call_args_list[1].kwargs["json"]
-        self.assertIsInstance(text_body["messages"][-1]["content"], str)
-        parts = vision_body["messages"][-1]["content"]
-        self.assertTrue(any(isinstance(p, dict) and p.get("type") == "image_url" for p in parts))
+        self.assertTrue(text_body["instructions"])
+        self.assertTrue(text_body["stream"])
+        self.assertIn({"type": "input_text", "text": "Reply with only OK."}, text_body["input"][0]["content"])
+        parts = vision_body["input"][0]["content"]
+        self.assertTrue(any(isinstance(p, dict) and p.get("type") == "input_image" for p in parts))
         self.assertTrue(any(
-            isinstance(p, dict) and str(p.get("image_url", {}).get("url", "")).startswith("data:image/png;base64,")
+            isinstance(p, dict) and str(p.get("image_url", "")).startswith("data:image/png;base64,")
             for p in parts
         ))
 

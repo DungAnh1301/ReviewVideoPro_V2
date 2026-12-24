@@ -81,6 +81,41 @@ class ApiTransportTest(unittest.TestCase):
                 self.assertEqual(body["model"], model)
                 self.assertIn("data:image/jpeg;base64,YWJj", json.dumps(body))
 
+    def test_custom_gpt6_uses_responses_streaming_for_vision(self):
+        entry = dict(self.entry, provider="custom", url="https://a6api.test/v1", model="gpt-6.2-sol")
+        self.post.return_value = reply(
+            'data: {"type":"response.output_text.delta","delta":"Red"}\n'
+            'data: {"type":"response.completed","response":{"output_text":"Red"}}\n',
+            mime="text/event-stream",
+        )
+        result = api.call_api_entry(
+            entry, "What color?", ["data:image/png;base64,YWJj"], system_prompt="System",
+        )
+        self.assertEqual(result, "Red")
+        self.post.assert_called_once()
+        args, kw = self.post.call_args
+        self.assertEqual(args[0], "https://a6api.test/v1/responses")
+        body = kw["json"]
+        self.assertEqual(body["model"], "gpt-6.2-sol")
+        self.assertEqual(body["instructions"], "System")
+        self.assertTrue(body["stream"])
+        self.assertFalse(body["store"])
+        self.assertEqual(body["reasoning"], {"effort": "low"})
+        parts = body["input"][0]["content"]
+        self.assertEqual(parts[0], {"type": "input_image", "image_url": "data:image/png;base64,YWJj"})
+        self.assertEqual(parts[-1], {"type": "input_text", "text": "What color?"})
+
+    def test_custom_gpt6_responses_missing_route_falls_back_to_chat(self):
+        entry = dict(self.entry, provider="custom", url="https://a6api.test/v1", model="gpt-6.2-sol")
+        self.post.side_effect = [
+            reply('{"error":{"message":"Invalid URL (POST /v1/responses)","code":"api_route_not_found"}}', 400),
+            reply({"choices": [{"message": {"content": "OK"}}]}),
+        ]
+        self.assertEqual(api.call_api_entry(entry, "Question"), "OK")
+        self.assertEqual([c.args[0] for c in self.post.call_args_list], [
+            "https://a6api.test/v1/responses", "https://a6api.test/v1/chat/completions",
+        ])
+
     def test_xingchi_stream_exact_model_and_vision(self):
         entry = dict(self.entry, provider="xingchi", url="https://api.xingchiapi.com/v1", model="gpt-6.1-sol")
         self.post.return_value = reply(

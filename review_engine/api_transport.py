@@ -19,6 +19,17 @@ _ENDPOINTS = (_CHAT, _RESPONSES, _MESSAGES)
 _Images = str | Path | Iterable[str | Path] | None
 
 
+def _prefers_responses(provider: str, model: str) -> bool:
+    low = model.lower()
+    if provider == "xingchi":
+        return True
+    if provider == "agentrouter":
+        return "deepseek" not in low
+    # GPT-6 relays (a6api gpt-6.2-sol) support vision reliably on the Responses
+    # streaming endpoint, while their chat/completions image route hangs/fails.
+    return provider == "custom" and low.startswith("gpt-6")
+
+
 def _endpoints(url: str, provider: str, model: str) -> list[tuple[str, str]]:
     base = url.strip().rstrip("/")
     parsed = urlsplit(base)
@@ -33,7 +44,7 @@ def _endpoints(url: str, provider: str, model: str) -> list[tuple[str, str]]:
         base += "/v1"
     if parsed.hostname == "api.anthropic.com" or base.lower().endswith("/anthropic/v1"):
         first = _MESSAGES
-    elif provider == "xingchi" or (provider == "agentrouter" and "deepseek" not in model.lower()):
+    elif _prefers_responses(provider, model):
         first = _RESPONSES
     else:
         first = _CHAT
@@ -46,7 +57,10 @@ def _unsupported_endpoint(response: requests.Response) -> bool:
     if response.status_code not in (400, 404, 405, 422):
         return False
     detail = response.text[:1024].lower()
-    if any(token in detail for token in ("unsupported endpoint", "unknown endpoint", "unsupported_endpoint")):
+    if any(token in detail for token in (
+        "unsupported endpoint", "unknown endpoint", "unsupported_endpoint",
+        "api_route_not_found", "invalid url",
+    )):
         return True
     return response.status_code in (404, 405) and "model" not in detail
 
@@ -152,12 +166,17 @@ def _request(endpoint: str, provider: str, model: str, key: str, system: str,
         payload["input"] = [{"role": "user", "content": parts}]
         if system:
             payload["instructions"] = system
-        if provider in ("agentrouter", "xingchi"):
+        payload.setdefault("instructions", "Follow the user's instructions.")
+        if provider in ("agentrouter", "xingchi") or (
+            provider == "custom" and model.lower().startswith("gpt-6")
+        ):
             effort = "medium" if tier in ("high", "max") else "low"
             payload["reasoning"] = {"effort": "high" if tier == "max" and provider == "agentrouter" else effort}
         if provider == "xingchi":
-            payload.setdefault("instructions", "Follow the user's instructions.")
             payload.update(store=False, stream=True)
+        elif provider == "custom":
+            payload.setdefault("store", False)
+            payload.setdefault("stream", True)
     else:
         messages = [{"role": "system", "content": system}] if system else []
         parts = [{"type": "image_url", "image_url": {"url": uri}} for uri in images]
