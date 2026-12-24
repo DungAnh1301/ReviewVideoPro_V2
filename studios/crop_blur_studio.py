@@ -12,7 +12,7 @@ Chức năng:
    - Shaded Overlay mờ tối bên ngoài khung Crop.
    - Vùng phủ mờ màu cam nhạt cho Blur Mask (che logo, watermark, sub cứng).
    - Nhận diện hit_test bán kính 14px, đổi con trỏ chuột ngữ cảnh (SizeFDiag, SizeBDiag, SizeHor, SizeVer, SizeAll).
-3. Hỗ trợ các tỷ lệ khung hình: Tự do, 9:16, 16:9, 1:1, 4:5, 3:4.
+3. Hỗ trợ các tỷ lệ khung hình: Tự do, 9:16, 16:9, 1:1, 4:5, 3:4, 4:3.
 4. Thuật toán Clamping an toàn chống tràn viền (MIN_CROP_SIZE = 20, MIN_BLUR_SIZE = 10).
 5. Trích xuất frame mẫu giây 2.0 bằng OpenCV (tránh frame đen đầu video) hoặc chọn ảnh tùy biến.
 6. Xây dựng chuỗi lệnh FFmpeg filter_complex (Background Fast Boxblur + Foreground Crop + Blur Mask Sub-stream).
@@ -754,6 +754,7 @@ class CropInteractiveCanvas(QWidget):
         if r == "1:1": return 1.0
         if r == "4:5": return 4.0 / 5.0
         if r == "3:4": return 3.0 / 4.0
+        if r == "4:3": return 4.0 / 3.0
         return None
 
     # --------------------------------------------------------------------------
@@ -1098,7 +1099,7 @@ class CapCutCropStudioDialog(QDialog):
         lbl_ratio = QLabel("Tỷ lệ khung:")
         lbl_ratio.setStyleSheet("color: #cdd6f4; font-weight: bold; font-size: 12px;")
         self.cb_ratio = QComboBox()
-        self.cb_ratio.addItems(["Tự do", "9:16", "16:9", "1:1", "4:5", "3:4"])
+        self.cb_ratio.addItems(["Tự do", "9:16", "16:9", "1:1", "4:5", "3:4", "4:3"])
         self.cb_ratio.setFixedHeight(30)
         self.cb_ratio.setStyleSheet("background: #181825; color: #f9e2af; font-weight: bold; font-size: 12px; border: 1px solid #45475a; border-radius: 5px; padding: 2px 8px;")
         self.cb_ratio.currentTextChanged.connect(self._on_ratio_changed)

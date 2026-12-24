@@ -1709,7 +1709,7 @@ class CapCutFrameSubStudioWidget(QWidget):
         ar_row = QHBoxLayout()
         ar_row.setSpacing(4)
         self._ar_btns: dict[str, QPushButton] = {}
-        for ar in ("9:16", "3:4", "4:5", "1:1", "16:9"):
+        for ar in ("9:16", "3:4", "4:3", "4:5", "1:1", "16:9"):
             b = QPushButton(ar)
             b.setCheckable(True)
             b.setMinimumWidth(0)

@@ -38,7 +38,7 @@ class ChannelIsolationTests(unittest.TestCase):
         ratio = visible().width() / visible().height()
         editor.sld_sx.setValue(155)
         self.assertAlmostEqual(visible().width() / visible().height(), ratio, places=5)
-        for aspect in ('9:16', '3:4', '1:1', '4:5', '16:9'):
+        for aspect in ('9:16', '3:4', '4:3', '1:1', '4:5', '16:9'):
             editor._crop_center(aspect)
             a, b = map(int, aspect.split(':'))
             self.assertAlmostEqual(visible().width() / visible().height(), a/b, places=5)

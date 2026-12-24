@@ -1116,8 +1116,8 @@ def _eval_features(inter_m: dict[str, Any], vis_m: dict[str, Any], perf_m: dict[
         and bool(inter_m.get("crop_clamp_ok")) and inter_m.get("crop_dim_ratio", 1.0) <= 0.87 and inter_m.get("crop_grid_visible_ratio", 0.0) >= 0.4,
         f"lệch {inter_m.get('crop_track_err_px', 99):.3f} px, tối còn {inter_m.get('crop_dim_ratio', 1)*100:.0f}%, lưới {inter_m.get('crop_grid_visible_ratio', 0)*100:.0f}%")
     add("Kéo Title / Part badge / Subtitle mượt (số lẻ %)", bool(inter_m.get("overlay_drag_ok")))
-    add("Đủ tỉ lệ khung CapCut (9:16, 3:4, 4:5, 1:1, 16:9)", all(k in ASPECT_RATIO_MAP for k in ("9:16", "3:4", "4:5", "1:1", "16:9")),
-        "3:4 = 1440×1920")
+    add("Đủ tỉ lệ khung (9:16, 3:4, 4:3, 4:5, 1:1, 16:9)", all(k in ASPECT_RATIO_MAP for k in ("9:16", "3:4", "4:3", "4:5", "1:1", "16:9")),
+        "3:4 = 1440×1920, 4:3 = 1440×1080")
     # Renderer nhận số lẻ cho Title/Part/Sub
     renderer_float_ok = False
     try:

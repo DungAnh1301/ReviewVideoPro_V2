@@ -1,7 +1,7 @@
 """ReviewVideo Pro V2 — Direct GPU NVENC Frame + 8-Color HSL HDR + Title + Karaoke Sub MP4 Renderer.
 
 Produces ready-to-upload TikTok/YouTube MP4 parts directly (NO CapCut PC required!):
-- Canvas aspect ratios: 9:16, 3:4, 4:5, 1:1, 16:9
+- Canvas aspect ratios: 9:16, 3:4, 4:3, 4:5, 1:1, 16:9
 - All 5 CapCut Canvas background modes: blur (live Gaussian), style (12 presets), image, color, black
 - Exact AutoTT/CapCut Crop + Independent X/Y Scale + Offset framing
 - Real 33x33x33 3D LUT (.cube) export from `core.color_grading` (Smart HDR + 8-Color HSL + Sharpen + Vignette)
@@ -534,7 +534,7 @@ def build_karaoke_ass(
 # - 64 file 9:16  1080×1920: HEVC Main hvc1, 30fps, video 6617–7670 kbps (TB 7186)
 # Cả hai tỉ lệ đều ghi cùng tag `bitrate=10200000`, audio AAC LC 44.1kHz stereo ~192 kbps,
 # yuv420p bt709 / tv. Bitrate CapCut là theo tier 1080p30 (không chia theo số pixel / tỉ lệ),
-# nên mọi tỉ lệ 1080p30 (3:4, 9:16, 4:5, 1:1, 16:9) dùng chung mức dưới đây.
+# nên mọi tỉ lệ 1080p30 (3:4, 9:16, 4:3, 4:5, 1:1, 16:9) dùng chung mức dưới đây.
 CAPCUT_VIDEO_BITRATE = "7.1M"
 CAPCUT_VIDEO_MAXRATE = "10.2M"
 CAPCUT_VIDEO_BUFSIZE = "14.2M"
@@ -619,6 +619,7 @@ def _compute_output_size(cw: int, ch: int, frame_cfg: dict[str, Any] | None = No
 
     - 9:16 1080×1920 → 1080×1920
     - 3:4  1440×1920 → 1080×1440
+    - 4:3  1440×1080 → 1440×1080
     - 4:5  1080×1350 → 1080×1350
     - 1:1  1080×1080 → 1080×1080
     - 16:9 1920×1080 → 1920×1080

@@ -24,6 +24,9 @@ class TestComputeOutputSize(unittest.TestCase):
     def test_916_1080x1920_stays(self):
         self.assertEqual(rnd._compute_output_size(1080, 1920, {}), (1080, 1920))
 
+    def test_43_1440x1080_stays(self):
+        self.assertEqual(rnd._compute_output_size(1440, 1080, {}), (1440, 1080))
+
     def test_45_1080x1350_stays(self):
         self.assertEqual(rnd._compute_output_size(1080, 1350, {}), (1080, 1350))
 

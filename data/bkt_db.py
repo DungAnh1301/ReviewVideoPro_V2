@@ -27,7 +27,7 @@ DEFAULT_PART_DELAY_SEC = 5      # Giãn cách mặc định giữa các Part khi
 
 
 DEFAULT_FRAME_SUB_CONFIG: dict[str, Any] = {
-    "aspect_ratio": "9:16",          # 9:16 | 3:4 | 4:5 | 1:1 | 16:9
+    "aspect_ratio": "9:16",          # 9:16 | 3:4 | 4:3 | 4:5 | 1:1 | 16:9
     "canvas_width": 1080,
     "canvas_height": 1920,
     "bg_mode": "blur",               # blur | color | style | image | black
@@ -127,6 +127,7 @@ DEFAULT_ACCOUNT_CONFIG: dict[str, Any] = {
 ASPECT_RATIO_MAP: dict[str, tuple[int, int]] = {
     "9:16": (1080, 1920),
     "3:4": (1440, 1920),  # Chuẩn 100% CapCut PC 3:4 (1440x1920 Full HD dọc)
+    "4:3": (1440, 1080),  # Ngang cổ điển 4:3 (1440x1080 Full HD)
     "4:5": (1080, 1350),
     "1:1": (1080, 1080),
     "16:9": (1920, 1080),
