@@ -232,6 +232,8 @@ class PackagingRulesTests(unittest.TestCase):
         self.assertIn("app_v2.py", arcs)
         self.assertIn("core/updater.py", arcs)
         self.assertIn("core/update_manager.py", arcs)
+        self.assertIn("core/bkt_db.py", arcs)
+        self.assertIn("core/vps_client.py", arcs)
         self.assertIn("data/__init__.py", arcs)
         self.assertIn("data/bkt_db.py", arcs)
         self.assertIn("assets/color_grading_sample.mp4", arcs)

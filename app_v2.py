@@ -24,8 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut, QTextCursor
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -56,6 +56,9 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -86,7 +89,13 @@ from core.antigravity_processor import AntigravityProcessor
 from core.config_manager import load_config as load_core_config, save_config as save_core_config
 from core.v2_pipeline_worker import V2PipelineWorker
 from core.vpn_resolver import detect_expressvpn_cli, list_expressvpn_locations
-from data.bkt_db import BKTDatabase, DEFAULT_FRAME_SUB_CONFIG, merge_account_config
+from core.vps_client import (
+    ConvitconVPSClient,
+    DEFAULT_SERVER_URL,
+    extract_youtube_video_id,
+    merge_v2_nicknames_into_note,
+)
+from core.bkt_db import BKTDatabase, DEFAULT_FRAME_SUB_CONFIG, merge_account_config
 from studios.capcut_frame_sub_studio import CapCutFrameSubDialog, CapCutFrameSubStudioWidget
 
 
@@ -1729,6 +1738,89 @@ class UpdateDownloadWorker(QThread):
             self.finished_download.emit(False, "", self.manifest, str(exc))
 
 
+class _ConvitconBridge(QObject):
+    status = Signal(bool, str)
+    channels = Signal(list)
+    video_ready = Signal(dict)
+    auth_expired = Signal(str)
+    log_line = Signal(str)
+
+
+_WEB_STATES = {
+    "present": ("#34d399", "Đã có kênh này trong tài khoản Convitcon đang đăng nhập."),
+    "missing": ("#fb7185", "Chưa tìm thấy kênh trong tài khoản Convitcon này. Tích Canh V2 để thêm kênh."),
+    "unchecked": ("#94a3b8", "Chưa quét danh sách kênh trên Convitcon."),
+    "no_link": ("#60caff", "Thiếu link YouTube hoặc @handle. Bổ sung trong Motip để đối chiếu."),
+    "same_name": ("#fbbf24", "Có kênh trùng tên. Kiểm tra lại link hoặc Channel ID trước khi bật Canh V2."),
+}
+
+_WATCH_DAY_HINT = "Sau khi đăng thành công, kênh nhận video mới từ 00:00 UTC kế tiếp (07:00 giờ Việt Nam)."
+_WATCH_TOGGLE_HINT = "Bật hoặc tắt canh trên ReviewVideo V2 ở máy này.\n" + _WATCH_DAY_HINT
+
+
+def _web_status_icon(state: str, color: str) -> QIcon:
+    # Use the same logical size on standard and high-DPI screens.
+    pixmap = QPixmap(48, 48)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    tint = QColor(color)
+    tint.setAlpha(36)
+    painter.setBrush(tint)
+    if state == "same_name":
+        triangle = QPainterPath()
+        triangle.moveTo(12, 3)
+        triangle.lineTo(22, 20)
+        triangle.lineTo(2, 20)
+        triangle.closeSubpath()
+        painter.drawPath(triangle)
+        painter.drawLine(12, 9, 12, 13)
+        painter.drawPoint(12, 17)
+    elif state == "no_link":
+        # Two open chain links, with a gap at the center.
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.translate(12, 12)
+        painter.rotate(-45)
+        for _ in range(2):
+            link = QPainterPath()
+            link.moveTo(-3, -4)
+            link.lineTo(-7, -4)
+            link.cubicTo(-12.5, -4, -12.5, 4, -7, 4)
+            link.lineTo(-3, 4)
+            painter.drawPath(link)
+            painter.drawLine(0, -9, 0, -6)
+            painter.rotate(180)
+    else:
+        painter.drawEllipse(3, 3, 18, 18)
+        if state == "present":
+            painter.drawLine(8, 12, 11, 15)
+            painter.drawLine(11, 15, 16, 9)
+        elif state == "missing":
+            painter.drawLine(9, 9, 15, 15)
+            painter.drawLine(9, 15, 15, 9)
+        else:
+            painter.drawLine(12, 7, 12, 12)
+            painter.drawLine(12, 12, 15, 14)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class _WebStatusDelegate(QStyledItemDelegate):
+    """Center the status icon while keeping the table's native row selection."""
+
+    def paint(self, painter, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        icon = QIcon(cell.icon)
+        cell.icon = QIcon()
+        cell.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, cell, painter, cell.widget)
+        bounds = QStyle.alignedRect(cell.direction, Qt.AlignmentFlag.AlignCenter, QSize(24, 24), cell.rect)
+        icon.paint(painter, bounds)
+
+
 # ======================================================================
 # MAIN STUDIO WINDOW (AUTOTT ULTRA-COMPACT EDITION)
 # ======================================================================
@@ -1753,6 +1845,23 @@ class ReviewVideoV2Window(QMainWindow):
         self.v2_settings = self._load_v2_settings()
         self._worker: V2PipelineWorker | None = None
         self._bg_workers: list[QThread] = []
+        self._vps_client = ConvitconVPSClient()
+        self._vps_bridge = _ConvitconBridge(self)
+        self._vps_bridge.status.connect(self._on_convitcon_status)
+        self._vps_bridge.channels.connect(self._on_convitcon_channels)
+        self._vps_bridge.video_ready.connect(self._on_convitcon_video_ready)
+        self._vps_bridge.auth_expired.connect(self._on_convitcon_auth_expired)
+        self._vps_bridge.log_line.connect(self._append_run_log)
+        self._vps_client.on_status_change = self._vps_bridge.status.emit
+        self._vps_client.on_channels_updated = self._vps_bridge.channels.emit
+        self._vps_client.on_new_video = self._vps_bridge.video_ready.emit
+        self._vps_client.on_auth_expired = self._vps_bridge.auth_expired.emit
+        self._vps_client.on_log = self._vps_bridge.log_line.emit
+        self._vps_logged_in = False
+        self._vps_channels: list[dict[str, Any]] = []
+        self._vps_channels_scan_complete = False
+        self._watch_auto_resume = False
+        self._pending_vps_videos: list[dict[str, Any]] = []
         self._api_pool_records: list[dict[str, Any]] = []
         self._avatar_cache: dict[str, QIcon] = {}
         self._avatar_inflight: set[str] = set()
@@ -1867,6 +1976,8 @@ class ReviewVideoV2Window(QMainWindow):
             self.statusBar().showMessage(f"♻️ Đã phục hồi an toàn {recovered} tác vụ gián đoạn trước đó.")
         else:
             self.statusBar().showMessage("Sẵn sàng — Dán link YouTube tự nhận Kênh & Motip ➔ Render GPU ➔ Auto-Up TikTok!")
+        if "--self-test" not in sys.argv:
+            QTimer.singleShot(500, self._release_waiting_watch_videos)
 
     def _switch_page(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
@@ -1893,6 +2004,7 @@ class ReviewVideoV2Window(QMainWindow):
             "output_dir": str(APP_ROOT / "output_v2"),
             "hide_chrome_desktop2": False,
             "chrome_scale": 0.80,
+            "convitcon_username": "",
             "last_motif_config": None,
         }
         if self.settings_path.is_file():
@@ -2162,6 +2274,293 @@ class ReviewVideoV2Window(QMainWindow):
         w.finished.connect(w.deleteLater)
         w.start()
 
+    def _connect_convitcon_async(self) -> None:
+        username = self.edt_convitcon_username.text().strip()
+        password = self.edt_convitcon_password.text()
+        if not username or not password:
+            QMessageBox.information(self, "Đăng nhập VPS", "Nhập tài khoản và mật khẩu web trước.")
+            return
+        self.btn_convitcon_login.setEnabled(False)
+        self.btn_convitcon_login.setText("⏳ Đang kết nối")
+
+        def _login_and_scan():
+            login_result = self._vps_client.login(DEFAULT_SERVER_URL, username, password)
+            if not login_result[0]:
+                return login_result, False, [], ""
+            scan_ok, channels, scan_message = self._vps_client.fetch_my_channels_checked()
+            return login_result, scan_ok, channels, scan_message
+
+        def _done(result, err):
+            self.btn_convitcon_login.setEnabled(True)
+            self.btn_convitcon_login.setText("🔌 Kết nối")
+            if err:
+                self.lbl_convitcon_status.setText(f"Lỗi kết nối: {err}")
+                QMessageBox.warning(self, "Lỗi kết nối VPS", str(err))
+                return
+            login_result, scan_ok, channels, scan_message = result or (
+                (False, "Không có phản hồi từ máy chủ."), False, [], ""
+            )
+            ok, message = login_result
+            self.lbl_convitcon_status.setText(str(message))
+            if not ok:
+                QMessageBox.warning(self, "Đăng nhập VPS thất bại", str(message))
+                return
+            self._vps_logged_in = True
+            self._vps_channels_scan_complete = bool(scan_ok)
+            self._vps_channels = list(channels or []) if scan_ok else []
+            self._refresh_channels_table()
+            self.v2_settings["convitcon_username"] = username
+            self._save_v2_settings_file()
+            self.edt_convitcon_password.clear()
+            self._vps_client.start_watching()
+            if scan_ok:
+                self.lbl_convitcon_status.setText(
+                    f"Đã kết nối · thấy {len(channels)} kênh trên web"
+                )
+                self._append_run_log(
+                    f"🔎 Đã quét Kho YouTube: thấy {len(channels)} kênh trên Convitcon."
+                )
+            else:
+                self.lbl_convitcon_status.setText(
+                    f"Đã kết nối · chưa quét được danh sách web ({scan_message})"
+                )
+                self._append_run_log(
+                    f"⚠️ Đăng nhập được nhưng chưa đọc được danh sách kênh Convitcon: {scan_message}"
+                )
+            self._append_run_log(f"🌐 Đã mở luồng canh {DEFAULT_SERVER_URL}.")
+            watched_ids = [int(ch["id"]) for ch in self.db.list_watched_channels()]
+            if scan_ok:
+                self._sync_watched_vps_channel_notes(watched_ids, remote_channels=channels)
+
+        self._run_async(
+            _login_and_scan,
+            _done,
+        )
+
+    def _stop_convitcon_stream(self) -> None:
+        self._vps_client.stop_watching()
+        self.lbl_convitcon_status.setText("Đã ngắt luồng SSE. Phiên đăng nhập còn trong ứng dụng.")
+
+    def _on_convitcon_status(self, connected: bool, status: str) -> None:
+        label = getattr(self, "lbl_convitcon_status", None)
+        if label is not None:
+            label.setText(str(status))
+            color = "#34d399" if connected else "#fbbf24"
+            label.setStyleSheet(f"color:{color}; font-size:11px;")
+
+    def _on_convitcon_channels(self, channels: list[dict[str, Any]]) -> None:
+        self._vps_channels = list(channels or [])
+        self._vps_channels_scan_complete = True
+        if hasattr(self, "tbl_channels"):
+            self._refresh_channels_table()
+
+    def _on_convitcon_auth_expired(self, message: str) -> None:
+        self._vps_logged_in = False
+        self._on_convitcon_status(False, str(message))
+        self._append_run_log(f"🔒 {message}")
+
+    def _sync_watched_vps_channel_notes(
+        self, channel_ids: list[int], remote_channels: list[dict[str, Any]] | None = None
+    ) -> None:
+        if not self._vps_logged_in:
+            return
+        target_ids = list(dict.fromkeys(int(channel_id) for channel_id in channel_ids if int(channel_id) > 0))
+        if not target_ids:
+            return
+
+        def _sync():
+            channels = (
+                list(remote_channels)
+                if remote_channels is not None
+                else self._vps_client.fetch_my_channels()
+            )
+            remote_by_id = {
+                str(item.get("channel_id") or "").strip().lower(): item
+                for item in channels
+                if str(item.get("channel_id") or "").strip()
+            }
+            results = []
+            for local_id in target_ids:
+                local = self.db.get_channel(local_id)
+                if not local or not bool(local.get("watch_enabled")):
+                    continue
+                remote_id = str(local.get("vps_channel_id") or "").strip()
+                if not remote_id:
+                    continue
+                remote = remote_by_id.get(remote_id.lower())
+                if not remote:
+                    results.append((local["name"], False, "Không thấy kênh này trong danh sách VPS đã đăng nhập."))
+                    continue
+                nicknames = [
+                    str(account.get("name") or "").strip()
+                    for account in self.db.find_accounts_for_channel(local_id)
+                    if str(account.get("name") or "").strip()
+                ]
+                current_note = str(remote.get("note") or "").strip()
+                desired_note = merge_v2_nicknames_into_note(current_note, nicknames)
+                if desired_note == current_note:
+                    continue
+                ok, message = self._vps_client.update_channel_note(
+                    int(remote.get("id") or 0), remote_id, desired_note
+                )
+                results.append((local["name"], ok, message))
+            return results
+
+        def _done(results, err):
+            if err:
+                self._append_run_log(f"⚠️ Không đồng bộ được Note Nick lên VPS: {err}")
+                return
+            for channel_name, ok, message in results or []:
+                prefix = "✅" if ok else "⚠️"
+                self._append_run_log(f"{prefix} Note VPS · {channel_name}: {message}")
+
+        self._run_async(_sync, _done)
+
+    def _on_channel_watch_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._refreshing_channels_table or item.column() != 7:
+            return
+        channel_id = int(item.data(Qt.ItemDataRole.UserRole) or 0)
+        if not channel_id:
+            return
+        enabled = item.checkState() == Qt.CheckState.Checked
+        channel = self.db.get_channel(channel_id)
+        if not channel:
+            self._refresh_channels_table()
+            return
+        if not enabled:
+            self.db.set_channel_watch(channel_id, False)
+            self._append_run_log(f"⏸️ Đã tắt Canh cho kênh '{channel['name']}'.")
+            self._refresh_channels_table()
+            return
+        if not self._vps_logged_in:
+            QMessageBox.information(self, "Chưa kết nối VPS", "Hãy đăng nhập VPS trong Hệ Thống trước khi bật Canh.")
+            self._refresh_channels_table()
+            return
+        channel_url = str(channel.get("youtube_url") or "").strip()
+        if not channel_url:
+            QMessageBox.warning(self, "Thiếu link kênh", "Kênh cần có link YouTube hoặc @handle để bật Canh.")
+            self._refresh_channels_table()
+            return
+
+        self.tbl_channels.setEnabled(False)
+        self.statusBar().showMessage(f"Đang kiểm tra / đăng ký kênh '{channel['name']}' trên VPS...")
+
+        def _done(result, err):
+            self.tbl_channels.setEnabled(True)
+            ok, remote, message = result if result else (False, None, str(err or "Không có phản hồi từ VPS."))
+            remote_id = str((remote or {}).get("channel_id") or "").strip()
+            if err or not ok or not remote_id:
+                reason = str(err or message or "VPS không trả Channel ID.")
+                self._append_run_log(f"❌ Không bật được Canh cho '{channel['name']}': {reason}")
+                self._refresh_channels_table()
+                QMessageBox.warning(self, "Không đăng ký được kênh", reason)
+                return
+            self.db.set_vps_channel_id(channel_id, remote_id)
+            self.db.set_channel_watch(channel_id, True)
+            self._replay_pending_vps_videos(remote_id)
+            active_accounts = self.db.find_active_accounts_for_channel(channel_id)
+            if active_accounts:
+                self._append_run_log(
+                    f"👁️ Đang canh '{channel['name']}' qua VPS · {len(active_accounts)} Nick active."
+                )
+            else:
+                self._append_run_log(
+                    f"👁️ Đang canh '{channel['name']}' qua VPS · chưa có Nick active, video mới sẽ chờ."
+                )
+            self._refresh_channels_table()
+            self._release_waiting_watch_videos(channel_id)
+            self._sync_watched_vps_channel_notes([channel_id])
+            self.statusBar().showMessage(f"Đã bật Canh cho '{channel['name']}' trên {DEFAULT_SERVER_URL}.")
+
+        self._run_async(
+            lambda: self._vps_client.ensure_channel(channel_url),
+            _done,
+        )
+
+    def _on_convitcon_video_ready(self, payload: dict[str, Any]) -> None:
+        remote_id = str(payload.get("channel_id") or "").strip()
+        channel = self.db.find_channel_by_vps_id(remote_id)
+        if not channel:
+            if remote_id:
+                self._pending_vps_videos.append(dict(payload))
+                del self._pending_vps_videos[:-200]
+            return
+        if not bool(channel.get("watch_enabled")):
+            return
+        source_url = str(payload.get("url") or "").strip()
+        video_id = extract_youtube_video_id(source_url) or str(payload.get("video_id") or "").strip()
+        if not video_id or not source_url:
+            self._append_run_log(f"⚠️ VPS gửi video thiếu ID hoặc link cho kênh '{channel['name']}'.")
+            return
+        title = str(payload.get("title") or video_id).strip()
+        result = self.db.queue_watched_video(int(channel["id"]), video_id, source_url, title)
+        if result.get("skip_reason") == "posted_today":
+            self._append_run_log(
+                f"⏭️ [Canh] {channel['name']} đã đăng hôm nay. Bỏ qua '{title}', nhận lại từ 00:00 UTC."
+            )
+            self._refresh_queue_table()
+            return
+        if result.get("skip_reason") == "previously_skipped":
+            self._append_run_log(
+                f"⏭️ [Canh] {channel['name']} đã bỏ qua video '{title}' trong ngày đã đăng."
+            )
+            return
+        jobs = result.get("jobs") or []
+        if result.get("waiting_for_account"):
+            if result.get("created"):
+                self._append_run_log(
+                    f"⏳ [Canh] {channel['name']} · {title} đã lưu chờ Nick TikTok active."
+                )
+            return
+        if not jobs:
+            return
+        self._watch_auto_resume = True
+        for job in jobs:
+            self._append_run_log(
+                f"⚡ [Canh · Job #{job['job_id']}] {title} ➔ '{channel['name']}' ➔ Nick #{job['account_id']} · ưu tiên kế tiếp."
+            )
+        self._refresh_queue_table()
+        self._refresh_accounts_table()
+        if self._worker is None or not self._worker.isRunning():
+            QTimer.singleShot(0, self._resume_watched_queue_if_pending)
+
+    def _replay_pending_vps_videos(self, remote_id: str) -> None:
+        waiting = [
+            payload for payload in self._pending_vps_videos
+            if str(payload.get("channel_id") or "").strip() == remote_id
+        ]
+        self._pending_vps_videos = [
+            payload for payload in self._pending_vps_videos
+            if str(payload.get("channel_id") or "").strip() != remote_id
+        ]
+        for payload in waiting:
+            self._on_convitcon_video_ready(payload)
+
+    def _release_waiting_watch_videos(self, channel_id: int | None = None) -> None:
+        if self.db.skip_posted_watch_jobs():
+            self._refresh_queue_table()
+        released = self.db.release_watched_videos(channel_id)
+        if not released:
+            return
+        self._watch_auto_resume = True
+        self._append_run_log(
+            f"📥 Đã đưa {len(released)} video đang chờ Nick vào hàng đợi Canh ưu tiên."
+        )
+        self._refresh_queue_table()
+        self._refresh_accounts_table()
+        QTimer.singleShot(0, self._resume_watched_queue_if_pending)
+
+    def _resume_watched_queue_if_pending(self) -> None:
+        if not self._watch_auto_resume:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        started = self._start_v2_queue(
+            auto_up=True, silent=True, job_source_filter="watch"
+        )
+        if not started:
+            self._watch_auto_resume = False
+
     def _confirm_nicks_posted_today(
         self,
         posted_items: list[tuple[str, dict[str, Any]]],
@@ -2300,7 +2699,7 @@ class ReviewVideoV2Window(QMainWindow):
         self._run_async(_resolve_all, _on_resolved)
 
     def _refresh_queue_table(self) -> None:
-        jobs = self.db.list_jobs(limit=250)
+        jobs = self.db.list_jobs(limit=250, queue_order=True)
         self.tbl_jobs.setRowCount(len(jobs))
         for r, j in enumerate(jobs):
             ch_name = str(j.get("channel_name") or "").strip()
@@ -2310,11 +2709,14 @@ class ReviewVideoV2Window(QMainWindow):
                 ch_name or "—",
                 acc_name,
                 j["source_url"],
-                j["work_mode"],
-                j["status"],
+                (f"Canh · {j['work_mode']}" if j.get("source_kind") == "watch" else j["work_mode"]),
+                "Bỏ qua" if j["status"] == "skipped" else j["status"],
             ]
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(val)
+                if c == 5 and j["status"] == "skipped":
+                    it.setToolTip(j["error_msg"])
+                    it.setForeground(QColor("#94a3b8"))
                 it.setData(Qt.ItemDataRole.UserRole, int(j["id"]))
                 it.setData(Qt.ItemDataRole.UserRole + 1, str(j.get("output_dir") or ""))
                 if c == 1 and ch_name:
@@ -2455,14 +2857,28 @@ class ReviewVideoV2Window(QMainWindow):
             if out_dir and os.path.isdir(out_dir):
                 os.startfile(out_dir)
 
-    def _start_v2_queue(self, auto_up: bool = True) -> bool:
+    def _start_v2_queue(
+        self,
+        auto_up: bool = True,
+        silent: bool = False,
+        job_source_filter: str | None = None,
+    ) -> bool:
         if self._worker is not None and self._worker.isRunning():
-            QMessageBox.information(self, "Đang chạy", "Hàng đợi Render & Auto-Up đang chạy rồi!")
+            if not silent:
+                QMessageBox.information(self, "Đang chạy", "Hàng đợi Render & Auto-Up đang chạy rồi!")
             return False
-        pending = [j for j in self.db.list_jobs(limit=500) if j.get("status") == "pending"]
+        if self.db.skip_posted_watch_jobs():
+            self._refresh_queue_table()
+        pending = [
+            job for job in self.db.list_jobs(limit=1000, queue_order=True)
+            if job.get("status") == "pending"
+            and (not job_source_filter or job.get("source_kind") == job_source_filter)
+        ]
         if not pending:
-            QMessageBox.information(self, "Hàng đợi trống", "Chưa có link YouTube nào đang chờ ('pending')!")
+            if not silent:
+                QMessageBox.information(self, "Hàng đợi trống", "Chưa có link YouTube nào đang chờ ('pending')!")
             return False
+        deferred_accounts: set[int] = set()
         if auto_up:
             # Chặn an toàn: Nick nào hôm nay đã đăng mà vẫn còn bài chờ Render & Đăng → hỏi xác nhận.
             from core.post_status import get_accounts_today_status
@@ -2489,7 +2905,17 @@ class ReviewVideoV2Window(QMainWindow):
             except Exception:
                 start_today_map = {}
             start_posted_ids = {aid for aid, st in start_today_map.items() if st.get("posted_today")}
-            if start_posted_ids:
+            if silent and start_posted_ids:
+                # A Nick can have posted for a different channel before being reassigned.
+                deferred_accounts = start_posted_ids
+                pending = [job for job in pending if job["account_id"] not in deferred_accounts]
+                self._append_run_log(
+                    f"⏸️ [Canh] {len(deferred_accounts)} Nick đã đăng hôm nay cần xác nhận bằng nút Render & Đăng."
+                )
+                if not pending:
+                    self.statusBar().showMessage("Canh đang chờ xác nhận do Nick đã đăng hôm nay.")
+                    return False
+            elif start_posted_ids:
                 seen_start: set[int] = set()
                 start_posted_items: list[tuple[str, dict[str, Any]]] = []
                 for j in uploadable_jobs:
@@ -2517,6 +2943,8 @@ class ReviewVideoV2Window(QMainWindow):
             output_root=out_root,
             auto_upload=bool(auto_up),
             parent=self,
+            job_source_filter=job_source_filter,
+            deferred_accounts=deferred_accounts,
         )
         self._worker.log_line.connect(self._append_run_log)
         self._worker.queue_changed.connect(self._refresh_queue_table)
@@ -2526,11 +2954,16 @@ class ReviewVideoV2Window(QMainWindow):
         self.btn_run_auto_up.setEnabled(False)
         self.btn_run_only.setEnabled(False)
         self.btn_stop_queue.setEnabled(True)
-        self._append_run_log(f"▶️ Bắt đầu chạy {len(pending)} bài ({'Render + Auto-Up' if auto_up else 'Chỉ Render MP4'})...")
+        source_label = " · chỉ video Canh" if job_source_filter == "watch" else ""
+        self._append_run_log(
+            f"▶️ Bắt đầu chạy {len(pending)} bài{source_label} "
+            f"({'Render + Auto-Up' if auto_up else 'Chỉ Render MP4'})..."
+        )
         self._worker.start()
         return True
 
     def _stop_v2_queue(self) -> None:
+        self._watch_auto_resume = False
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
             self.btn_stop_queue.setEnabled(False)
@@ -2562,6 +2995,8 @@ class ReviewVideoV2Window(QMainWindow):
         self._refresh_accounts_table()
         self._refresh_sidebar_status()
         self.statusBar().showMessage(f"🏁 {summary}")
+        if self._watch_auto_resume:
+            QTimer.singleShot(300, self._resume_watched_queue_if_pending)
         if getattr(self, "_pending_update", None):
             QTimer.singleShot(800, self._apply_pending_update_if_any)
 
@@ -2620,11 +3055,22 @@ class ReviewVideoV2Window(QMainWindow):
 
         btn_ref_ch = QPushButton("↻")
         btn_ref_ch.setFixedWidth(30)
-        btn_ref_ch.clicked.connect(self._refresh_channels_table)
+        btn_ref_ch.setToolTip("Làm mới Kho YouTube và quét lại Convitcon khi đã đăng nhập")
+        btn_ref_ch.clicked.connect(self._refresh_channel_pool)
         tb.addWidget(btn_ref_ch)
         lay.addLayout(tb)
 
-        self.tbl_channels = QTableWidget(0, 6)
+        self.tbl_channels = QTableWidget(0, 8)
+        check_mark = Path(__file__).resolve().parent / "assets" / "check_white.png"
+        self.tbl_channels.setStyleSheet(f"""
+            QTableWidget::indicator {{
+                width: 14px; height: 14px; margin-left: 18px;
+                border: 1px solid #607b93; border-radius: 4px; background: #0b131c;
+            }}
+            QTableWidget::indicator:checked {{
+                border-color: #10b981; background: #059669; image: url("{check_mark.as_posix()}");
+            }}
+        """)
         self.tbl_channels.setAlternatingRowColors(True)
         self.tbl_channels.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_channels.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -2638,14 +3084,27 @@ class ReviewVideoV2Window(QMainWindow):
             "Chế Độ Dựng",
             "Khung · Màu · Sub",
             "Ghi Chú",
+            "Trên web",
+            "Canh V2",
         ])
         hc = self.tbl_channels.horizontalHeader()
         hc.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.tbl_channels.setColumnWidth(0, 185)
-        self.tbl_channels.setColumnWidth(2, 155)
-        self.tbl_channels.setColumnWidth(3, 180)
-        self.tbl_channels.setColumnWidth(4, 175)
-        self.tbl_channels.setColumnWidth(5, 130)
+        hc.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        self.tbl_channels.setColumnWidth(0, 172)
+        self.tbl_channels.setColumnWidth(2, 150)
+        self.tbl_channels.setColumnWidth(3, 161)
+        self.tbl_channels.setColumnWidth(4, 167)
+        self.tbl_channels.setColumnWidth(5, 115)
+        self.tbl_channels.setColumnWidth(6, 68)
+        self.tbl_channels.setColumnWidth(7, 72)
+        self._web_icons = {state: _web_status_icon(state, color) for state, (color, _) in _WEB_STATES.items()}
+        self.tbl_channels.setItemDelegateForColumn(6, _WebStatusDelegate(self.tbl_channels))
+        self.tbl_channels.horizontalHeaderItem(6).setToolTip(
+            "Trạng thái kênh trên Convitcon. Rê chuột vào biểu tượng để xem chi tiết."
+        )
+        self.tbl_channels.horizontalHeaderItem(7).setToolTip(_WATCH_TOGGLE_HINT)
+        self._refreshing_channels_table = False
+        self.tbl_channels.itemChanged.connect(self._on_channel_watch_item_changed)
         self.tbl_channels.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tbl_channels.customContextMenuRequested.connect(self._on_channel_context_menu)
         self.tbl_channels.cellDoubleClicked.connect(self._on_channel_double_clicked)
@@ -2672,6 +3131,8 @@ class ReviewVideoV2Window(QMainWindow):
         return QIcon(out)
 
     def _ensure_channel_avatar_async(self, ch_name: str, yt_url: str) -> None:
+        if "--self-test" in sys.argv:
+            return
         key = ch_name.strip().lower()
         if not key or key in self._avatar_cache or key in self._avatar_inflight:
             return
@@ -2708,6 +3169,8 @@ class ReviewVideoV2Window(QMainWindow):
         self._run_async(_fetch, _done)
 
     def _ensure_tiktok_avatar_async(self, acc_name: str) -> None:
+        if "--self-test" in sys.argv:
+            return
         from core.channel_avatar import normalize_tiktok_handle
 
         handle = normalize_tiktok_handle(acc_name)
@@ -2744,6 +3207,18 @@ class ReviewVideoV2Window(QMainWindow):
 
         self._run_async(_fetch, _done)
 
+    def _channel_web_status(self, channel: dict[str, Any]) -> str:
+        if not self._vps_channels_scan_complete:
+            return "unchecked"
+        url = str(channel.get("youtube_url") or "").strip()
+        if not url:
+            return "no_link"
+        if self._vps_client.find_matching_channel(self._vps_channels, url, allow_name_fallback=False):
+            return "present"
+        if self._vps_client.find_matching_channel(self._vps_channels, url, channel["name"]):
+            return "same_name"
+        return "missing"
+
     def _refresh_channels_table(self) -> None:
         q = self.edt_ch_search.text().strip() if hasattr(self, "edt_ch_search") else ""
         flt = str(self.cmb_ch_filter.currentData() or "all") if hasattr(self, "cmb_ch_filter") else "all"
@@ -2760,6 +3235,7 @@ class ReviewVideoV2Window(QMainWindow):
             or (flt == "backup" and int(c.get("assigned_count") or 0) == 0)
         ]
 
+        self._refreshing_channels_table = True
         self.tbl_channels.setRowCount(len(chs))
         mode_labels = {"review": "Review AI", "condense": "Thu Gọn", "documentary": "Phóng Sự 50/50", "fast_chop": "⚡ Băm Nhanh"}
         for r, c in enumerate(chs):
@@ -2793,8 +3269,57 @@ class ReviewVideoV2Window(QMainWindow):
                     else:
                         self._ensure_tiktok_avatar_async(first_acc)
                 self.tbl_channels.setItem(r, col, it)
+            state = self._channel_web_status(c)
+            description = _WEB_STATES[state][1]
+            web_item = QTableWidgetItem(self._web_icons[state], "")
+            web_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            web_item.setToolTip(description)
+            web_item.setData(Qt.ItemDataRole.AccessibleTextRole, description)
+            web_item.setData(Qt.ItemDataRole.UserRole, int(c["id"]))
+            self.tbl_channels.setItem(r, 6, web_item)
 
+            watch_item = QTableWidgetItem()
+            watch_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            watch_item.setData(Qt.ItemDataRole.UserRole, int(c["id"]))
+            watch_item.setCheckState(
+                Qt.CheckState.Checked if bool(c.get("watch_enabled")) else Qt.CheckState.Unchecked
+            )
+            remote_id = str(c.get("vps_channel_id") or "").strip()
+            watch_item.setToolTip(
+                f"Đã bật Canh trên {DEFAULT_SERVER_URL} · {remote_id}\n{_WATCH_DAY_HINT}"
+                if bool(c.get("watch_enabled")) and remote_id
+                else _WATCH_TOGGLE_HINT
+            )
+            self.tbl_channels.setItem(r, 7, watch_item)
+
+        self._refreshing_channels_table = False
         self._refresh_sidebar_status()
+
+    def _refresh_channel_pool(self) -> None:
+        self._refresh_channels_table()
+        if not self._vps_logged_in:
+            return
+
+        self.statusBar().showMessage("Đang quét lại danh sách kênh trên Convitcon...")
+
+        def _done(result, err):
+            if err:
+                self.statusBar().showMessage(f"Không quét được danh sách web: {err}", 5000)
+                return
+            ok, channels, message = result or (False, [], "Không có phản hồi từ máy chủ.")
+            if not ok:
+                self.statusBar().showMessage(f"Không quét được danh sách web: {message}", 5000)
+                return
+            self._on_convitcon_channels(channels)
+            self.statusBar().showMessage(
+                f"Đã quét xong: thấy {len(channels)} kênh trên Convitcon.", 5000
+            )
+
+        self._run_async(self._vps_client.fetch_my_channels_checked, _done)
 
     def _selected_channel_id(self) -> int:
         row = self.tbl_channels.currentRow()
@@ -3150,6 +3675,8 @@ class ReviewVideoV2Window(QMainWindow):
             try:
                 self.db.upsert_account(**p)
                 self._refresh_all_views()
+                self._release_waiting_watch_videos()
+                self._sync_watched_vps_channel_notes([int(p.get("channel_id") or 0)])
                 self.statusBar().showMessage(f"➕ Đã thêm Nick TikTok BKT: {p['name']}")
             except Exception as exc:
                 QMessageBox.warning(self, "Lỗi thêm Nick", str(exc))
@@ -3164,14 +3691,22 @@ class ReviewVideoV2Window(QMainWindow):
             try:
                 self.db.upsert_account(**p, account_id=account_id)
                 self._refresh_all_views()
+                self._release_waiting_watch_videos()
+                self._sync_watched_vps_channel_notes(
+                    [int(acc.get("channel_id") or 0), int(p.get("channel_id") or 0)]
+                )
                 self.statusBar().showMessage(f"💾 Đã cập nhật Nick TikTok BKT: {p['name']}")
             except Exception as exc:
                 QMessageBox.warning(self, "Lỗi lưu Nick", str(exc))
 
     def _delete_account(self, account_id: int, name: str) -> None:
         if QMessageBox.question(self, "Xóa Nick BKT", f"Xóa nick '{name}' khỏi Database V2?") == QMessageBox.StandardButton.Yes:
+            account = self.db.get_account(account_id)
             self.db.delete_account(account_id)
             self._refresh_all_views()
+            self._sync_watched_vps_channel_notes(
+                [int((account or {}).get("channel_id") or 0)]
+            )
 
     # ==================================================================
     # PAGE 3: ZERO-SCROLL 2x2 SYSTEM SETTINGS GRID (AUTOTT COMPACT)
@@ -3483,6 +4018,49 @@ class ReviewVideoV2Window(QMainWindow):
         sys_v.addStretch()
         grid.addWidget(gb_sys, 1, 1)
 
+        # ── CONVITCON VIDEO WATCH ──
+        gb_watch = QGroupBox("🌐 Canh video qua VPS")
+        watch_v = QVBoxLayout(gb_watch)
+        watch_v.setContentsMargins(8, 10, 8, 8)
+        watch_v.setSpacing(6)
+        self.lbl_convitcon_domain = QLabel(DEFAULT_SERVER_URL)
+        self.lbl_convitcon_domain.setStyleSheet("color:#38bdf8; font-weight:700; font-size:11px;")
+        watch_v.addWidget(self.lbl_convitcon_domain)
+
+        watch_user_row = QHBoxLayout()
+        watch_user_row.setSpacing(5)
+        self.edt_convitcon_username = QLineEdit(
+            str(self.v2_settings.get("convitcon_username") or "")
+        )
+        self.edt_convitcon_username.setPlaceholderText("Tài khoản web")
+        self.edt_convitcon_username.setMinimumWidth(80)
+        watch_user_row.addWidget(self.edt_convitcon_username, 1)
+        self.edt_convitcon_password = QLineEdit()
+        self.edt_convitcon_password.setPlaceholderText("Mật khẩu")
+        self.edt_convitcon_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edt_convitcon_password.setMinimumWidth(80)
+        self.edt_convitcon_password.returnPressed.connect(self._connect_convitcon_async)
+        watch_user_row.addWidget(self.edt_convitcon_password, 1)
+        watch_v.addLayout(watch_user_row)
+
+        watch_action_row = QHBoxLayout()
+        watch_action_row.setSpacing(5)
+        self.btn_convitcon_login = QPushButton("🔌 Kết nối")
+        self.btn_convitcon_login.setProperty("class", "btn-primary")
+        self.btn_convitcon_login.clicked.connect(self._connect_convitcon_async)
+        self.btn_convitcon_stop = QPushButton("⏹ Ngắt luồng")
+        self.btn_convitcon_stop.clicked.connect(self._stop_convitcon_stream)
+        watch_action_row.addWidget(self.btn_convitcon_login)
+        watch_action_row.addWidget(self.btn_convitcon_stop)
+        watch_action_row.addStretch()
+        watch_v.addLayout(watch_action_row)
+
+        self.lbl_convitcon_status = QLabel("Chưa đăng nhập")
+        self.lbl_convitcon_status.setWordWrap(True)
+        self.lbl_convitcon_status.setStyleSheet("color:#94a3b8; font-size:11px;")
+        watch_v.addWidget(self.lbl_convitcon_status)
+        grid.addWidget(gb_watch, 2, 0)
+
         # ── SOFTWARE UPDATE ──
         gb_upd = QGroupBox("🔄 5. Cập nhật phần mềm (Tự động)")
         upd_v = QVBoxLayout(gb_upd)
@@ -3502,7 +4080,7 @@ class ReviewVideoV2Window(QMainWindow):
         upd_row.addWidget(self.lbl_update_status, 1)
         upd_row.addWidget(self.btn_check_update)
         upd_v.addLayout(upd_row)
-        grid.addWidget(gb_upd, 2, 0, 1, 2)
+        grid.addWidget(gb_upd, 2, 1)
 
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
@@ -4302,6 +4880,7 @@ class ReviewVideoV2Window(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._wait_async_workers(2000)
+        self._vps_client.close()
         super().closeEvent(event)
 
 

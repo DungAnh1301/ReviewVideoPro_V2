@@ -54,7 +54,7 @@ import numpy as np
 
 from core import capcut_lut_filters
 from core.color_grading import default_hsl_map
-from data.bkt_db import ASPECT_RATIO_MAP, DEFAULT_FRAME_SUB_CONFIG, BKTDatabase
+from core.bkt_db import ASPECT_RATIO_MAP, DEFAULT_FRAME_SUB_CONFIG, BKTDatabase
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = PROJECT_ROOT / "data" / "bkt_studio.db"

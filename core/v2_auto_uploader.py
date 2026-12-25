@@ -13,14 +13,15 @@ import logging
 import os
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
 
+from core import post_status
 from core.vpn_resolver import detect_expressvpn_cli, resolve_and_pin_vpn_for_account
-from data.bkt_db import BKTDatabase, DEFAULT_PART_DELAY_SEC
+from core.bkt_db import BKTDatabase, DEFAULT_PART_DELAY_SEC
 
 logger = logging.getLogger("V2AutoUploader")
 
@@ -1349,7 +1350,9 @@ def _load_uploaded_part_indices(manifest_path: Path | None) -> set[int]:
         return set()
 
 
-def _record_uploaded_part_index(manifest_path: Path | None, part_idx: int) -> None:
+def _record_uploaded_part_index(
+    manifest_path: Path | None, part_idx: int, posted_at: datetime | None = None
+) -> None:
     if not manifest_path:
         return
     try:
@@ -1361,7 +1364,7 @@ def _record_uploaded_part_index(manifest_path: Path | None, part_idx: int) -> No
         cur = sorted({int(x) for x in (data.get("uploaded_parts") or []) if str(x).isdigit()} | {int(part_idx)})
         data["uploaded_parts"] = cur
         # Lưu mốc thời gian đăng thật (UTC+0) để UI Nick BKT biết hôm nay đã đăng hay chưa.
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+        now_str = (posted_at or post_status.now_utc()).strftime("%Y-%m-%d %H:%M:%S+00:00")
         times = data.get("uploaded_parts_at")
         if not isinstance(times, dict):
             times = {}
@@ -1377,6 +1380,22 @@ def _record_uploaded_part_index(manifest_path: Path | None, part_idx: int) -> No
         pass
 
 
+def _record_successful_post(
+    manifest_path: Path | None, part_idx: int, db: BKTDatabase | None, job_id: int,
+    log_cb: Callable[[str], None] | None,
+) -> None:
+    posted_at = post_status.now_utc()
+    _record_uploaded_part_index(manifest_path, part_idx, posted_at)
+    if db is None or not job_id:
+        return
+    try:
+        if db.record_job_upload(job_id, posted_at):
+            _emit(log_cb, f"[Canh · Job #{job_id}] Kênh đã đăng. Nhận video mới từ 00:00 UTC ngày mai.")
+    except Exception as exc:
+        # The post succeeded. The queue can also recover the UTC day from the manifest.
+        _emit(log_cb, f"[Canh · Job #{job_id}] Lỗi lưu ngày đăng vào hàng đợi: {exc}")
+
+
 def upload_parts_via_tiktok_studio(
     debug_addr: str,
     driver_path: str,
@@ -1387,6 +1406,8 @@ def upload_parts_via_tiktok_studio(
     part_delay_sec: int = DEFAULT_PART_DELAY_SEC,
     manifest_path: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
+    db: BKTDatabase | None = None,
+    job_id: int = 0,
 ) -> tuple[bool, str]:
     """Upload all remaining MP4 parts sequentially to TikTok Studio (with per-Part anti-disconnect resume)."""
     from selenium.webdriver.common.by import By
@@ -1442,7 +1463,7 @@ def upload_parts_via_tiktok_studio(
             if not ok_p:
                 return False, msg_p
 
-            _record_uploaded_part_index(manifest_path, idx)
+            _record_successful_post(manifest_path, idx, db, job_id, log_cb)
             uploaded_ok += 1
             _emit(log_cb, f"✅ [TikTok Studio] Hoàn tất đăng Part {idx}/{total}!")
             if idx < total:
@@ -1468,6 +1489,7 @@ def auto_upload_job_parts(
     hide_desktop2: bool = False,
     manifest_path: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
+    job_id: int = 0,
 ) -> tuple[bool, str]:
     """Full Phase-3 Auto-Up orchestration: Sticky ExpressVPN -> Compact/Hidden GPM Profile -> TikTok Studio -> Clean Close."""
     acc_id = int(account["id"])
@@ -1494,6 +1516,8 @@ def auto_upload_job_parts(
     )
     try:
         return upload_parts_via_tiktok_studio(
+            db=db,
+            job_id=job_id,
             debug_addr=dbg_addr,
             driver_path=drv_path,
             parts=parts,
@@ -1527,11 +1551,13 @@ class StreamingTikTokUploader:
         log_cb: Callable[[str], None] | None = None,
         chrome_scale: float = 0.80,
         hide_desktop2: bool = False,
+        job_id: int = 0,
     ):
         import queue
         import threading
 
         self.db = db
+        self.job_id = job_id
         self.account = account
         self.caption_text = caption_text
         self.gpm_api_url = gpm_api_url
@@ -1616,7 +1642,7 @@ class StreamingTikTokUploader:
         if not ok_p:
             return False, msg_p
 
-        _record_uploaded_part_index(Path(mp4_path).parent / "manifest.json", idx)
+        _record_successful_post(Path(mp4_path).parent / "manifest.json", idx, self.db, self.job_id, self.log_cb)
         _emit(self.log_cb, f"✅ [TikTok Studio] Hoàn tất đăng Part {idx}/{total}!")
         return True, "OK"
 

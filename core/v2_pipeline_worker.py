@@ -23,7 +23,7 @@ from core import cancel_manager
 from core.config_manager import load_config, save_config
 from core.v2_auto_uploader import StreamingTikTokUploader, auto_upload_job_parts
 from core.v2_frame_sub_renderer import MIN_BKT_UPLOAD_SEC, _probe_video_info, compute_fast_chop_ranges, render_v2_final_parts
-from data.bkt_db import BKTDatabase, DEFAULT_PART_DELAY_SEC
+from core.bkt_db import BKTDatabase, DEFAULT_PART_DELAY_SEC
 from review_engine.ai_preflight import plan_routes
 
 
@@ -110,12 +110,16 @@ class V2PipelineWorker(QThread):
         output_root: Path,
         auto_upload: bool = True,
         parent=None,
+        job_source_filter: str | None = None,
+        deferred_accounts: set[int] | None = None,
     ):
         super().__init__(parent)
         self.db = db
         self.v2_settings = dict(v2_settings or {})
         self.output_root = Path(output_root)
         self.auto_upload = bool(auto_upload)
+        self.job_source_filter = str(job_source_filter or "").strip() or None
+        self.deferred_accounts = deferred_accounts
         self._stop_flag = False
         self.current_job_id: int = 0
         self._aborted_job_ids: set[int] = set()
@@ -278,7 +282,7 @@ class V2PipelineWorker(QThread):
 
             while not self._stop_flag:
                 cancel_manager.reset_cancel()
-                job = self.db.claim_next_pending_job(os.getpid())
+                job = self.db.claim_next_pending_job(os.getpid(), self.job_source_filter, self.deferred_accounts)
                 if not job:
                     break
                 jid = int(job["id"])
@@ -330,6 +334,7 @@ class V2PipelineWorker(QThread):
                             self.queue_changed.emit()
                             up_ok, up_msg = auto_upload_job_parts(
                                 db=self.db,
+                                job_id=jid,
                                 account=acc,
                                 parts=existing_parts,
                                 caption_text=cap_saved,
@@ -434,6 +439,7 @@ class V2PipelineWorker(QThread):
                             self.queue_changed.emit()
                             streamer = StreamingTikTokUploader(
                                 db=self.db,
+                                job_id=jid,
                                 account=acc,
                                 caption_text=full_caption,
                                 gpm_api_url=str(self.v2_settings.get("gpm_api_url") or "http://127.0.0.1:13600"),
@@ -689,6 +695,7 @@ class V2PipelineWorker(QThread):
                         self.queue_changed.emit()
                         streamer = StreamingTikTokUploader(
                             db=self.db,
+                            job_id=jid,
                             account=acc,
                             caption_text=full_caption,
                             gpm_api_url=str(self.v2_settings.get("gpm_api_url") or "http://127.0.0.1:13600"),

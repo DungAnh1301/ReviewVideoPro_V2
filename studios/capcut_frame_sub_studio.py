@@ -79,7 +79,7 @@ from core.color_grading import (
     default_hsl_map,
     has_active_grading,
 )
-from data.bkt_db import ASPECT_RATIO_MAP, DEFAULT_FRAME_SUB_CONFIG
+from core.bkt_db import ASPECT_RATIO_MAP, DEFAULT_FRAME_SUB_CONFIG
 
 
 def hex_to_ass_bgr(hex_color: str, alpha: str = "00") -> str:

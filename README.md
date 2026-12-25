@@ -91,7 +91,8 @@ Yêu cầu: đã cài `gh` CLI và đăng nhập tài khoản có quyền ghi re
 | `studios/` | Các studio chỉnh sửa hiển thị trên GUI |
 | `assets/`, `luts/`, `forms/` | Tài nguyên giao diện, font và form mẫu |
 | `vendor/` | Thư viện CapCut TTS đi kèm |
-| `data/` | Chỉ commit `__init__.py` và `bkt_db.py`; DB/cookie/settings thật được `.gitignore` |
+| `core/bkt_db.py` | Mã quản lý SQLite và nâng cấp cấu trúc bảng khi mở V2. Trình cập nhật cũ giữ nguyên cả thư mục `data/`. |
+| `data/` | Chỉ commit `__init__.py` và `bkt_db.py` để tương thích với script cũ. DB, cookie và thiết lập cá nhân được `.gitignore`. |
 | `tests/` | Bộ test offline |
 
 ## Lưu ý bảo mật
