@@ -135,7 +135,7 @@ class LoginWindowTests(unittest.TestCase):
             self.events.extend(["event: video_ready", "data: " + json.dumps(video), ""])
         win.close()
         reopened = self.window()
-        self.wait_until(lambda: reopened.db.list_watched_video_inbox())
+        self.wait_until(lambda: reopened._vps_channels_scan_complete and reopened.db.list_watched_video_inbox())
         self.assertTrue(reopened._vps_logged_in)
         self.assertEqual([v["video_id"] for v in reopened.db.list_watched_video_inbox()], ["watch000001"])
         self.assertEqual([v["name"] for v in reopened.db.list_watched_channels()], ["watch"])
@@ -143,6 +143,22 @@ class LoginWindowTests(unittest.TestCase):
         self.assertEqual(self.posts[0], self.posts[1])
         self.assertEqual((self.scans, self.streams), (2, 2))
         self.assertFalse(reopened._vps_scan_timer.isActive())
+
+    def test_unavailable_channel_list_keeps_web_icons_and_skips_note_lookup(self):
+        win = self.login()
+        channel_id = win.db.upsert_channel("watch", "@watch")
+        win.db.set_vps_channel_id(channel_id, self.remote["channel_id"])
+        win.db.set_channel_watch(channel_id, True)
+        logs = []
+        win._append_run_log = logs.append
+        with patch.object(win._vps_client, "fetch_my_channels_checked", return_value=(False, [], "Mất kết nối")):
+            win._sync_watched_vps_channel_notes([channel_id])
+            self.wait_until(lambda: logs)
+        self.assertIn("Mất kết nối", logs[0])
+        self.assertNotIn("Không thấy kênh", logs[0])
+        self.assertEqual(win._vps_channels, [self.remote])
+        self.assertTrue(win._vps_logged_in)
+        self.assertTrue(self.saved.is_file())
 
     def test_pause_resume_and_explicit_logout(self):
         win = self.login()

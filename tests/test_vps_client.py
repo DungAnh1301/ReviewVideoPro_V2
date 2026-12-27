@@ -2,7 +2,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import requests
 
@@ -93,6 +93,168 @@ class VPSLoginTests(unittest.TestCase):
         self.client.on_auth_expired.assert_called_once()
         self.assertFalse(self.client.login_rejected)
         self.assertTrue(self.client.auth_expired)
+
+    @patch("core.vps_client.time.sleep")
+    def test_channel_scan_retries_a_transient_reset_for_idempotent_get(self, sleep):
+        self.session.get.side_effect = [
+            requests.ConnectionError("10054"), FakeResponse(200, {"channels": [{"id": 1}]}),
+        ]
+        self.client.on_log = Mock()
+        ok, channels, message = self.client.fetch_my_channels_checked()
+        self.assertTrue(ok, message)
+        self.assertEqual(channels, [{"id": 1}])
+        self.assertEqual(self.session.get.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+        self.session.post.assert_not_called()
+        self.client.on_log.assert_not_called()
+
+    @patch("core.vps_client.time.sleep")
+    def test_reset_retries_leave_one_auth_renewal_for_a_later_401(self, sleep):
+        self.session.post.return_value = self.success
+        self.assertTrue(self.login())
+        self.session.get.side_effect = [
+            requests.exceptions.ChunkedEncodingError("10054"), requests.Timeout(),
+            self.unauthorized, FakeResponse(200, {"channels": []}),
+        ]
+        self.assertTrue(self.client.fetch_my_channels_checked()[0])
+        self.assertEqual(self.session.get.call_count, 4)
+        self.assertEqual(self.session.post.call_count, 2)
+        self.assertEqual(sleep.call_args_list, [call(0.25), call(0.5)])
+        self.client.on_auth_expired.assert_not_called()
+
+    @patch("core.vps_client.time.sleep")
+    def test_failed_channel_scan_logs_once_after_get_retries(self, sleep):
+        self.session.get.side_effect = requests.ConnectionError("Connection aborted.", ConnectionResetError(10054, "reset"))
+        logs = []
+        self.client.on_log = logs.append
+        ok, channels, message = self.client.fetch_my_channels_checked()
+        self.assertFalse(ok)
+        self.assertEqual(channels, [])
+        self.assertEqual(message, "Không đọc được danh sách kênh VPS.")
+        self.assertEqual(self.session.get.call_count, 3)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("/api/pc/my_channels", logs[0])
+        self.assertIn("10054", logs[0])
+        self.assertNotIn("ConnectionResetError", logs[0])
+        self.assertEqual(sleep.call_args_list, [call(0.25), call(0.5)])
+        self.assertFalse(self.client.auth_expired)
+
+    def test_stop_during_backoff_cancels_channel_scan(self):
+        self.session.get.side_effect = requests.ConnectionError("10054")
+        stop = threading.Event()
+
+        def cancel(delay):
+            stop.set()
+            return True
+
+        with patch.object(stop, "wait", side_effect=cancel) as wait:
+            self.assertFalse(self.client._read_my_channels(stop)[0])
+        wait.assert_called_once_with(0.25)
+        self.session.get.assert_called_once()
+
+    @patch("core.vps_client.time.sleep")
+    def test_close_during_backoff_prevents_next_get(self, sleep):
+        self.session.get.side_effect = requests.ConnectionError("10054")
+        sleep.side_effect = lambda delay: self.client.close()
+        self.assertFalse(self.client.fetch_my_channels_checked()[0])
+        self.session.get.assert_called_once()
+
+    @patch("core.vps_client.time.sleep")
+    def test_reset_does_not_replay_a_note_update(self, sleep):
+        self.session.post.side_effect = requests.ConnectionError("10054")
+        self.assertFalse(self.client.update_channel_note(1, "UC123", "note")[0])
+        self.session.post.assert_called_once()
+        sleep.assert_not_called()
+        self.assertFalse(self.client.auth_expired)
+
+    @patch("core.vps_client.requests.Session")
+    def test_stream_requests_uncompressed_live_events(self, factory):
+        response = factory.return_value.get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_lines.return_value = []
+        self.client._stream_once(threading.Event())
+        options = factory.return_value.get.call_args.kwargs
+        self.assertTrue(options["stream"])
+        self.assertEqual(options["headers"]["Accept"], "text/event-stream")
+        self.assertEqual(options["headers"]["Cache-Control"], "no-cache")
+        self.assertEqual(options["headers"]["Accept-Encoding"], "identity")
+
+    @patch("core.vps_client.requests.Session")
+    def test_short_stream_resets_back_off_until_heartbeat_and_keep_login(self, factory):
+        waits, logs = [], []
+        stop = self.client._stop_event
+        self.client.on_log = logs.append
+        self.client.request_channel_sync = Mock()
+        self.session.post.return_value = self.success
+        self.assertTrue(self.login())
+
+        def lines(**kwargs):
+            yield from ("event: connected", "data: {}", "")
+            if len(waits) == 6:
+                yield ": keepalive "
+            reset = ConnectionResetError(10054, "An existing connection was forcibly closed")
+            raise requests.exceptions.ChunkedEncodingError("Connection broken", reset)
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 7:
+                stop.set()
+            return stop.is_set()
+
+        response = factory.return_value.get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_lines.side_effect = lines
+        with patch.object(stop, "wait", side_effect=wait):
+            self.client._watch_loop()
+
+        self.assertEqual(waits, [2, 4, 8, 16, 30, 30, 2])
+        self.assertEqual(sum("10054" in msg for msg in logs), 7)
+        self.assertEqual(sum("Đã nối lại" in msg for msg in logs), 6)
+        self.assertFalse(any("ConnectionResetError" in msg for msg in logs))
+        self.session.post.assert_called_once()
+        self.client.on_auth_expired.assert_not_called()
+
+    def test_slow_scan_never_blocks_video_or_overwrites_newer_push(self):
+        started, resume = threading.Event(), threading.Event()
+        workers, updates, videos = [], [], []
+
+        def slow_scan(*args, **kwargs):
+            workers.append(threading.current_thread())
+            started.set()
+            resume.wait(3)
+            return FakeResponse(200, {"channels": [{"id": 1}]})
+
+        self.addCleanup(resume.set)
+        self.session.get.side_effect = slow_scan
+        self.client.on_new_video = videos.append
+        self.client.on_channels_updated = updates.append
+        self.client._dispatch_event("connected", "{}")
+        self.assertTrue(started.wait(2))
+        self.client.request_channel_sync(initial=True)  # login fallback timer
+        self.client._dispatch_event("connected", "{}")
+        self.client._dispatch_event("video_ready", '{"video_id":"vid00000001"}')
+        self.client._dispatch_event("channels_updated", '{"channels":[{"id":2}]}')
+        self.assertEqual(videos, [{"video_id": "vid00000001"}])
+        self.assertEqual(updates, [[{"id": 2}]])
+        resume.set()
+        workers[0].join(2)
+        self.assertFalse(workers[0].is_alive())
+        self.client.request_channel_sync(initial=True)
+        self.session.get.assert_called_once()
+        self.assertEqual(updates, [[{"id": 2}]])
+
+    def test_background_scan_recovers_after_exhausting_fast_retries_without_another_sse(self):
+        stop = self.client._stop_event
+        channels = [{"id": n} for n in range(25)]
+        self.session.get.side_effect = [ConnectionResetError(10054, "reset")] * 3 + [
+            FakeResponse(200, {"channels": channels}),
+        ]
+        self.client.on_channels_updated = Mock()
+        with patch.object(stop, "wait", return_value=False) as wait:
+            self.client._sync_channels(stop)
+        self.assertEqual(wait.call_args_list, [call(0.25), call(0.5), call(30)])
+        self.client.on_channels_updated.assert_called_once_with(channels)
+        self.client.on_auth_expired.assert_not_called()
 
     def test_close_during_login_suppresses_late_success(self):
         def closing(*args, **kwargs):

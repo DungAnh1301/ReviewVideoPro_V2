@@ -6,14 +6,28 @@ import json
 import re
 import threading
 import time
-from urllib.parse import urlparse
+from itertools import count
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import requests
 
 DEFAULT_SERVER_URL = "https://convitcon.cv"
-
+_CHANNEL_RETRY_SECONDS = 30
 _VIDEO_ID_RE = re.compile(r"(?:youtube(?:-nocookie)?\.com/(?:watch\?.*?v=|embed/|v/|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})")
+_TRANSIENT_ERRORS = (
+    requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError, ConnectionResetError,
+)
+
+
+def _network_error_text(exc: Exception) -> str:
+    # requests can wrap a Windows reset in multiple nested urllib3 exceptions.
+    message = str(exc)
+    if "10054" in message:
+        return "Kết nối bị ngắt (10054)"
+    if isinstance(exc, requests.Timeout):
+        return "Quá thời gian chờ máy chủ"
+    return (message or type(exc).__name__)[:180]
 
 
 def extract_youtube_video_id(value: str) -> str:
@@ -96,6 +110,13 @@ class ConvitconVPSClient:
         self._worker_thread: threading.Thread | None = None
         self._stream_session: requests.Session | None = None
         self._stream_lock = threading.Lock()
+        self._reconnect_delay = 0
+        self._channels_lock = threading.RLock()
+        self._scan_event: threading.Event | None = None
+        self._synced_event: threading.Event | None = None
+        self._channel_requests = count(1)
+        self._channels_revision = 0
+        self._latest_channels: list[dict[str, Any]] = []
         self._seen_lock = threading.Lock()
         self._seen_video_ids: set[str] = set()
         self._auth_lock = threading.RLock()
@@ -131,7 +152,8 @@ class ConvitconVPSClient:
                     break
         finally:
             probe_session.close()
-        return False, f"Không kết nối được máy chủ {DEFAULT_SERVER_URL}: {last_error or 'không có phản hồi'}"
+        reason = _network_error_text(last_error) if last_error else "không có phản hồi"
+        return False, f"Không kết nối được máy chủ {DEFAULT_SERVER_URL}: {reason}"
 
     def login(self, server_url: str, username: str, password: str) -> tuple[bool, str]:
         clean_user = str(username or "").strip()
@@ -156,7 +178,7 @@ class ConvitconVPSClient:
                     timeout=10,
                 )
             except requests.RequestException as exc:
-                return False, f"Lỗi đăng nhập VPS: {exc}"
+                return False, f"Lỗi đăng nhập VPS: {_network_error_text(exc)}"
 
             # Closing the GUI must not wait on a network call or let a late reply revive the login.
             with self._stream_lock:
@@ -210,7 +232,11 @@ class ConvitconVPSClient:
         stop_event: threading.Event | None = None,
     ) -> requests.Response | None:
         url = f"{self.base_url}{endpoint}"
-        for attempt in range(2):
+        # A lost POST response can mean the server has already added or updated a channel.
+        retry_delays = (0.25, 0.5) if payload is None else ()
+        network_retries = 0
+        auth_attempt = 0
+        while auth_attempt < 2:
             if self._closed or self.auth_expired or (stop_event and stop_event.is_set()):
                 return None
             version = self._auth_version
@@ -219,13 +245,26 @@ class ConvitconVPSClient:
                     response = self.session.get(url, timeout=timeout)
                 else:
                     response = self.session.post(url, json=payload, timeout=timeout)
-            except requests.RequestException as exc:
-                self._log(f"Không gọi được {endpoint}: {exc}")
-                return None
+            except (requests.RequestException, ConnectionResetError) as exc:
+                if self._closed or (stop_event and stop_event.is_set()):
+                    return None
+                transient = isinstance(exc, _TRANSIENT_ERRORS) and not isinstance(exc, requests.exceptions.SSLError)
+                if not transient or network_retries >= len(retry_delays):
+                    retry = f". Tự quét lại sau {_CHANNEL_RETRY_SECONDS} giây." if stop_event is not None else ""
+                    self._log(f"Không gọi được {endpoint}: {_network_error_text(exc)}{retry}")
+                    return None
+                delay = retry_delays[network_retries]
+                network_retries += 1
+                if stop_event is None:
+                    time.sleep(delay)
+                elif stop_event.wait(delay):
+                    return None
+                continue
             if response.status_code != 401:
                 return response
-            if not self._recover_auth(version, attempt, stop_event):
+            if not self._recover_auth(version, auth_attempt, stop_event):
                 return None
+            auth_attempt += 1
         return None
 
     def fetch_my_channels(self) -> list[dict[str, Any]]:
@@ -235,7 +274,51 @@ class ConvitconVPSClient:
     def fetch_my_channels_checked(self) -> tuple[bool, list[dict[str, Any]], str]:
         return self._read_my_channels()
 
+    def request_channel_sync(self, *, initial: bool = False) -> None:
+        """Coalesce the login timer and SSE scans without blocking video delivery."""
+        with self._channels_lock:
+            stop_event = self._stop_event
+            if self._closed or stop_event.is_set() or self._scan_event is stop_event:
+                return
+            if initial and self._synced_event is stop_event:
+                return
+            self._scan_event = stop_event
+        threading.Thread(
+            target=self._sync_channels, args=(stop_event,), name="ReviewVideoV2-VPS-Channels", daemon=True,
+        ).start()
+
+    def _sync_channels(self, stop_event: threading.Event) -> None:
+        try:
+            with self._channels_lock:
+                revision = self._channels_revision
+            while not stop_event.is_set():
+                ok, _, _ = self._read_my_channels(stop_event)
+                if ok or stop_event.wait(_CHANNEL_RETRY_SECONDS):
+                    return
+                # A push or a manual refresh may already have fixed the failed scan.
+                with self._channels_lock:
+                    if revision != self._channels_revision:
+                        return
+        finally:
+            with self._channels_lock:
+                if self._scan_event is stop_event:
+                    self._scan_event = None
+
+    def _publish_channels(self, channels: list, revision: int | None = None) -> list[dict[str, Any]]:
+        with self._channels_lock:
+            # Ignore late GETs overtaken by a newer read or a full channels_updated push.
+            if revision is None:
+                revision = next(self._channel_requests)
+            if revision < self._channels_revision:
+                return self._latest_channels
+            self._latest_channels = [item for item in channels if isinstance(item, dict)]
+            self._channels_revision = revision
+            self._synced_event = self._stop_event
+            self._emit(self.on_channels_updated, self._latest_channels)
+            return self._latest_channels
+
     def _read_my_channels(self, stop_event: threading.Event | None = None) -> tuple[bool, list[dict[str, Any]], str]:
+        revision = next(self._channel_requests)
         response = self._authenticated_request("/api/pc/my_channels", stop_event=stop_event)
         if self._closed or (stop_event and stop_event.is_set()):
             return False, [], "Đã dừng đồng bộ kênh VPS."
@@ -250,10 +333,7 @@ class ConvitconVPSClient:
             return False, [], "Máy chủ trả danh sách kênh không đúng định dạng."
         if not isinstance(data, dict) or not isinstance(data.get("channels"), list):
             return False, [], "Máy chủ trả danh sách kênh không đúng định dạng."
-        channels = data["channels"]
-        channels = [item for item in channels if isinstance(item, dict)]
-        self._emit(self.on_channels_updated, channels)
-        return True, channels, ""
+        return True, self._publish_channels(data["channels"], revision), ""
 
     @staticmethod
     def _channel_identity(value: str) -> str:
@@ -428,25 +508,29 @@ class ConvitconVPSClient:
         self.session.close()
 
     def _watch_loop(self) -> None:
+        previous_run = None
         while True:
             with self._stream_lock:
                 stop_event = self._stop_event
                 if stop_event.is_set() or self._closed:
                     self._worker_thread = None
                     return
+            if stop_event is not previous_run:
+                self._reconnect_delay = 0
+                previous_run = stop_event
+            reason = "Luồng canh đã đóng"
             try:
                 for attempt in range(2):
                     if not self._stream_once(stop_event, attempt):
                         break
-            except requests.RequestException as exc:
-                if not stop_event.is_set():
-                    self._log(f"Mất kết nối SSE ({exc}), đang nối lại.")
             except Exception as exc:
-                if not stop_event.is_set():
-                    self._log(f"Lỗi luồng SSE ({exc}), đang nối lại.")
+                reason = _network_error_text(exc)
             if not stop_event.is_set():
-                self._emit(self.on_status_change, False, "Đang nối lại VPS...")
-                stop_event.wait(2.0)
+                self._reconnect_delay = min(30, self._reconnect_delay * 2 or 2)
+                message = f"{reason}. Tự nối lại sau {self._reconnect_delay} giây."
+                self._log(f"[Canh VPS] {message}")
+                self._emit(self.on_status_change, False, message)
+                stop_event.wait(self._reconnect_delay)
 
     def _stream_once(self, stop_event: threading.Event, attempt: int = 0) -> bool:
         """Return True only when a refreshed session is ready for immediate retry."""
@@ -461,7 +545,15 @@ class ConvitconVPSClient:
             self._stream_session = stream_session
         try:
             with stream_session.get(
-                f"{self.base_url}/api/pc/stream", stream=True, timeout=(6, 40)
+                f"{self.base_url}/api/pc/stream",
+                stream=True,
+                timeout=(6, 40),
+                headers={
+                    "Accept": "text/event-stream",
+                    "Accept-Encoding": "identity",
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                },
             ) as response:
                 if stop_event.is_set():
                     return False
@@ -470,7 +562,7 @@ class ConvitconVPSClient:
                 if response.status_code != 200:
                     raise requests.HTTPError(f"HTTP {response.status_code}")
 
-                self._emit(self.on_status_change, True, f"Đang canh real-time ({self.last_ping_ms} ms)")
+                response.encoding = "utf-8"
                 event_name = "message"
                 data_lines: list[str] = []
                 for raw_line in response.iter_lines(chunk_size=256, decode_unicode=True):
@@ -482,8 +574,12 @@ class ConvitconVPSClient:
                     if not line:
                         if data_lines:
                             self._dispatch_event(event_name, "\n".join(data_lines), stop_event)
-                        event_name = "message"
-                        data_lines.clear()
+                            event_name = "message"
+                            data_lines.clear()
+                    elif line.startswith(": keepalive"):
+                        # A server can accept a connection and reset it right away.
+                        # Only reset the backoff once we see traffic beyond the greeting.
+                        self._reconnect_delay = 0
                     elif line.startswith("event:"):
                         event_name = line.partition(":")[2].strip()
                     elif line.startswith("data:"):
@@ -505,14 +601,19 @@ class ConvitconVPSClient:
             return
 
         if event_name == "connected":
-            self._read_my_channels(stop_event)
+            self._emit(self.on_status_change, True, f"Đang canh real-time ({self.last_ping_ms} ms)")
+            if self._reconnect_delay:
+                self._log("[Canh VPS] Đã nối lại, đang nhận video mới.")
+            self.request_channel_sync(initial=not self._reconnect_delay)
         elif event_name == "channels_updated":
+            self._reconnect_delay = 0
             channels = payload.get("channels")
             if isinstance(channels, list):
-                self._emit(self.on_channels_updated, [item for item in channels if isinstance(item, dict)])
+                self._publish_channels(channels)
             else:
-                self._read_my_channels(stop_event)
+                self.request_channel_sync()
         elif event_name == "video_ready":
+            self._reconnect_delay = 0
             video_id = extract_youtube_video_id(str(payload.get("url") or payload.get("video_id") or ""))
             if not video_id:
                 return

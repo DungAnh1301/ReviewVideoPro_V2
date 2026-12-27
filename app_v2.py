@@ -2308,7 +2308,7 @@ class ReviewVideoV2Window(QMainWindow):
         # The SSE connected event triggers the first scan. Fall back to HTTP if it is slow.
         self._vps_scan_timer = QTimer(bridge)
         self._vps_scan_timer.setSingleShot(True)
-        self._vps_scan_timer.timeout.connect(self._refresh_channel_pool)
+        self._vps_scan_timer.timeout.connect(lambda: client.request_channel_sync(initial=True))
         self._vps_logged_in = False
         self._vps_connecting = False
         self._vps_paused = False
@@ -2358,6 +2358,7 @@ class ReviewVideoV2Window(QMainWindow):
         if self._vps_logged_in:
             if self._vps_paused:
                 self._vps_paused = False
+                self._vps_scan_timer.start(10000)
                 self._vps_client.start_watching()
                 self._update_convitcon_controls()
                 self._on_convitcon_status(True, "Đang nối lại luồng canh…")
@@ -2409,6 +2410,7 @@ class ReviewVideoV2Window(QMainWindow):
 
     def _stop_convitcon_stream(self) -> None:
         self._vps_paused = True
+        self._vps_scan_timer.stop()
         self._vps_client.stop_watching()
         self._update_convitcon_controls()
         self.lbl_convitcon_status.setText("Tạm dừng canh. Bấm Kết nối để tiếp tục.")
@@ -2492,11 +2494,11 @@ class ReviewVideoV2Window(QMainWindow):
         client = self._vps_client
 
         def _sync():
-            channels = (
-                list(remote_channels)
-                if remote_channels is not None
-                else client.fetch_my_channels()
-            )
+            channels = remote_channels
+            if channels is None:
+                ok, channels, message = client.fetch_my_channels_checked()
+                if not ok:
+                    raise RuntimeError(message)
             remote_by_id = {
                 str(item.get("channel_id") or "").strip().lower(): item
                 for item in channels
