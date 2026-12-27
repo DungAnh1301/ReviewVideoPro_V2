@@ -80,6 +80,10 @@ class ConvitconVPSClient:
         self.base_url = DEFAULT_SERVER_URL
         self.username = ""
         self._password = ""
+        self.login_rejected = False
+        self.auth_expired = False
+        self._auth_version = 0
+        self._closed = False
         self.last_ping_ms = 0
 
         self.on_status_change: Callable[[bool, str], None] | None = None
@@ -98,7 +102,7 @@ class ConvitconVPSClient:
         self._last_channel_record: dict[str, Any] | None = None
 
     def _emit(self, callback: Callable[..., None] | None, *args: Any) -> None:
-        if callback is None:
+        if self._closed or callback is None:
             return
         try:
             callback(*args)
@@ -132,61 +136,97 @@ class ConvitconVPSClient:
     def login(self, server_url: str, username: str, password: str) -> tuple[bool, str]:
         clean_user = str(username or "").strip()
         clean_password = str(password or "").strip()
-        if not clean_user or not clean_password:
-            return False, "Vui lòng nhập tài khoản và mật khẩu VPS."
-
         with self._auth_lock:
+            self.login_rejected = False
+            if self._closed:
+                return False, "Đã đóng kết nối VPS."
+            if not clean_user or not clean_password:
+                return False, "Vui lòng nhập tài khoản và mật khẩu VPS."
             self.session.cookies.clear()
             self._emit(self.on_status_change, False, "Đang kiểm tra máy chủ...")
             ok, resolved = self.resolve_working_url(server_url)
             if not ok:
                 return False, resolved
+            if self._closed:
+                return False, "Đã đóng kết nối VPS."
             try:
                 response = self.session.post(
                     f"{self.base_url}/api/pc/login",
                     json={"username": clean_user, "password": clean_password},
                     timeout=10,
                 )
-                data = response.json() if response.content else {}
-            except (requests.RequestException, ValueError) as exc:
+            except requests.RequestException as exc:
                 return False, f"Lỗi đăng nhập VPS: {exc}"
 
-            if response.status_code != 200:
-                message = str(data.get("message") or data.get("error") or "Sai tài khoản hoặc mật khẩu VPS.")
-                return False, message
-
-            self.username = str(data.get("username") or clean_user)
-            self._password = clean_password
+            # Closing the GUI must not wait on a network call or let a late reply revive the login.
+            with self._stream_lock:
+                if self._closed:
+                    self.session.cookies.clear()
+                    return False, "Đã đóng kết nối VPS."
+                if response.status_code == 401:
+                    self.login_rejected = True
+                    self._password = ""
+                    return False, "Sai tài khoản hoặc mật khẩu VPS."
+                if response.status_code != 200:
+                    return False, f"Không đăng nhập được VPS (HTTP {response.status_code})."
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = None
+                if not isinstance(data, dict) or data.get("status") != "success":
+                    return False, "Phản hồi đăng nhập VPS không hợp lệ."
+                self.username = str(data.get("username") or clean_user)
+                self._password = clean_password
+                self.auth_expired = False
+                self._auth_version += 1
             self._emit(self.on_status_change, True, f"Đã đăng nhập {self.username}")
             return True, f"Kết nối thành công với {resolved}"
 
-    def _try_relogin(self) -> bool:
+    def _recover_auth(self, version: int, attempt: int, stop_event: threading.Event | None = None) -> bool:
+        """Retry one request once, sharing a new session across simultaneous 401s."""
         with self._auth_lock:
-            username, password, base_url = self.username, self._password, self.base_url
-        if not username or not password:
+            if self._closed or self.auth_expired or (stop_event and stop_event.is_set()):
+                return False
+            if version != self._auth_version:
+                return attempt == 0
+            if attempt == 0 and self.username and self._password and not self.login_rejected:
+                ok, _ = self.login(self.base_url, self.username, self._password)
+                if ok:
+                    return True
+            with self._stream_lock:
+                if self._closed or (stop_event and stop_event.is_set()):
+                    return False
+                self.auth_expired = True
+                self._stop_event.set()
+            message = "Chưa thể khôi phục phiên VPS."
+            if self.login_rejected:
+                message = "Phiên VPS hết hạn. Hãy đăng nhập lại."
+            self._emit(self.on_status_change, False, message)
+            self._emit(self.on_auth_expired, message)
             return False
-        ok, _message = self.login(base_url, username, password)
-        return ok
 
-    def _authenticated_get(self, endpoint: str, timeout: float = 8) -> requests.Response | None:
+    def _authenticated_request(
+        self, endpoint: str, *, payload: dict | None = None, timeout: float = 8,
+        stop_event: threading.Event | None = None,
+    ) -> requests.Response | None:
+        url = f"{self.base_url}{endpoint}"
         for attempt in range(2):
+            if self._closed or self.auth_expired or (stop_event and stop_event.is_set()):
+                return None
+            version = self._auth_version
             try:
-                response = self.session.get(f"{self.base_url}{endpoint}", timeout=timeout)
+                if payload is None:
+                    response = self.session.get(url, timeout=timeout)
+                else:
+                    response = self.session.post(url, json=payload, timeout=timeout)
             except requests.RequestException as exc:
                 self._log(f"Không gọi được {endpoint}: {exc}")
                 return None
             if response.status_code != 401:
                 return response
-            if attempt == 0 and self._try_relogin():
-                continue
-            self._expire_auth()
-            return None
+            if not self._recover_auth(version, attempt, stop_event):
+                return None
         return None
-
-    def _expire_auth(self) -> None:
-        self._stop_event.set()
-        self._emit(self.on_status_change, False, "Phiên đăng nhập hết hạn")
-        self._emit(self.on_auth_expired, "Phiên VPS hết hạn. Hãy đăng nhập lại.")
 
     def fetch_my_channels(self) -> list[dict[str, Any]]:
         ok, channels, _message = self.fetch_my_channels_checked()
@@ -195,8 +235,10 @@ class ConvitconVPSClient:
     def fetch_my_channels_checked(self) -> tuple[bool, list[dict[str, Any]], str]:
         return self._read_my_channels()
 
-    def _read_my_channels(self) -> tuple[bool, list[dict[str, Any]], str]:
-        response = self._authenticated_get("/api/pc/my_channels")
+    def _read_my_channels(self, stop_event: threading.Event | None = None) -> tuple[bool, list[dict[str, Any]], str]:
+        response = self._authenticated_request("/api/pc/my_channels", stop_event=stop_event)
+        if self._closed or (stop_event and stop_event.is_set()):
+            return False, [], "Đã dừng đồng bộ kênh VPS."
         if response is None or response.status_code != 200:
             if response is not None:
                 self._log(f"Đồng bộ kênh thất bại (HTTP {response.status_code}).")
@@ -206,9 +248,9 @@ class ConvitconVPSClient:
         except ValueError:
             self._log("Máy chủ trả danh sách kênh không đúng định dạng JSON.")
             return False, [], "Máy chủ trả danh sách kênh không đúng định dạng."
-        channels = data.get("channels") or []
-        if not isinstance(channels, list):
-            channels = []
+        if not isinstance(data, dict) or not isinstance(data.get("channels"), list):
+            return False, [], "Máy chủ trả danh sách kênh không đúng định dạng."
+        channels = data["channels"]
         channels = [item for item in channels if isinstance(item, dict)]
         self._emit(self.on_channels_updated, channels)
         return True, channels, ""
@@ -282,28 +324,21 @@ class ConvitconVPSClient:
             return False, "Nhập link hoặc @handle kênh YouTube."
         clean_note = str(note or "DeviceNoName").strip() or "DeviceNoName"
         payload = {"url": channel_url, "note": clean_note}
-        for attempt in range(2):
-            try:
-                response = self.session.post(
-                    f"{self.base_url}/api/pc/add_channel", json=payload, timeout=20
-                )
-            except requests.RequestException as exc:
-                return False, f"Lỗi thêm kênh lên VPS: {exc}"
-            if response.status_code == 401 and attempt == 0 and self._try_relogin():
-                continue
-            try:
-                data = response.json()
-            except ValueError:
-                data = {}
-            if response.status_code in (200, 201) and data.get("status") in ("success", "exists"):
-                remote_channel = data.get("channel")
-                self._last_channel_record = dict(remote_channel) if isinstance(remote_channel, dict) else None
-                self.fetch_my_channels()
-                return True, str(data.get("message") or "Kênh đã có trên VPS.")
-            if response.status_code == 401:
-                self._expire_auth()
-            return False, str(data.get("message") or f"Máy chủ từ chối thêm kênh (HTTP {response.status_code}).")
-        return False, "Không thêm được kênh lên VPS."
+        response = self._authenticated_request("/api/pc/add_channel", payload=payload, timeout=20)
+        if response is None:
+            return False, "Không thêm được kênh lên VPS."
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            return False, "Máy chủ trả thông tin kênh không đúng định dạng."
+        if response.status_code in (200, 201) and data.get("status") in ("success", "exists"):
+            remote_channel = data.get("channel")
+            self._last_channel_record = dict(remote_channel) if isinstance(remote_channel, dict) else None
+            self.fetch_my_channels()
+            return True, str(data.get("message") or "Kênh đã có trên VPS.")
+        return False, str(data.get("message") or f"Máy chủ từ chối thêm kênh (HTTP {response.status_code}).")
 
     def update_channel_note(
         self, row_id: int, channel_id: str, note: str
@@ -316,29 +351,22 @@ class ConvitconVPSClient:
             "channel_id": clean_channel_id,
             "note": str(note or "").strip()[:255],
         }
-        for attempt in range(2):
-            try:
-                response = self.session.post(
-                    f"{self.base_url}/api/pc/update_note", json=payload, timeout=8
-                )
-            except requests.RequestException as exc:
-                return False, f"Lỗi cập nhật Note VPS: {exc}"
-            try:
-                data = response.json() if response.content else {}
-            except ValueError:
-                data = {}
-            if response.status_code == 200 and data.get("status") == "success":
-                self.fetch_my_channels()
-                return True, "Đã đồng bộ Note Nick lên VPS."
-            if response.status_code == 401 and attempt == 0 and self._try_relogin():
-                continue
-            if response.status_code == 401:
-                self._expire_auth()
-            return False, str(
-                data.get("message")
-                or f"Máy chủ từ chối cập nhật Note (HTTP {response.status_code})."
-            )
-        return False, "Không cập nhật được Note VPS."
+        response = self._authenticated_request("/api/pc/update_note", payload=payload)
+        if response is None:
+            return False, "Không cập nhật được Note VPS."
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            return False, "Máy chủ trả thông tin Note không đúng định dạng."
+        if response.status_code == 200 and data.get("status") == "success":
+            self.fetch_my_channels()
+            return True, "Đã đồng bộ Note Nick lên VPS."
+        return False, str(
+            data.get("message")
+            or f"Máy chủ từ chối cập nhật Note (HTTP {response.status_code})."
+        )
 
     def ensure_channel(
         self, url_or_handle: str, note: str = "DeviceNoName"
@@ -367,58 +395,78 @@ class ConvitconVPSClient:
         return False, None, refresh_message or "Kênh đã thêm nhưng chưa đọc lại được bản ghi VPS."
 
     def start_watching(self) -> None:
-        self.stop_watching()
-        self._stop_event.clear()
-        self._worker_thread = threading.Thread(
-            target=self._watch_loop, name="ReviewVideoV2-VPS-SSE", daemon=True
-        )
-        self._worker_thread.start()
-
-    def stop_watching(self, timeout: float = 2.0) -> None:
-        self._stop_event.set()
         with self._stream_lock:
+            if self._closed or self.auth_expired:
+                return
+            # Never clear an event held by a pending SSE read. The single worker
+            # will pick up the new run when the previous read returns.
+            if self._stop_event.is_set():
+                self._stop_event = threading.Event()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            self._worker_thread = threading.Thread(
+                target=self._watch_loop, name="ReviewVideoV2-VPS-SSE", daemon=True
+            )
+            self._worker_thread.start()
+
+    def stop_watching(self, timeout: float = 0.0) -> None:
+        with self._stream_lock:
+            self._stop_event.set()
             stream_session = self._stream_session
+            worker = self._worker_thread
         if stream_session is not None:
             stream_session.close()
-        worker = self._worker_thread
-        if worker and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=max(0.0, timeout))
-        if worker is None or not worker.is_alive():
-            self._worker_thread = None
+        if timeout > 0 and worker and worker is not threading.current_thread():
+            worker.join(timeout=timeout)
 
     def close(self) -> None:
+        with self._stream_lock:
+            self._closed = True
+            self._password = ""
         self.stop_watching()
+        self.session.cookies.clear()
         self.session.close()
-        self._password = ""
 
     def _watch_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while True:
+            with self._stream_lock:
+                stop_event = self._stop_event
+                if stop_event.is_set() or self._closed:
+                    self._worker_thread = None
+                    return
             try:
-                self._stream_once()
+                for attempt in range(2):
+                    if not self._stream_once(stop_event, attempt):
+                        break
             except requests.RequestException as exc:
-                if not self._stop_event.is_set():
+                if not stop_event.is_set():
                     self._log(f"Mất kết nối SSE ({exc}), đang nối lại.")
             except Exception as exc:
-                if not self._stop_event.is_set():
+                if not stop_event.is_set():
                     self._log(f"Lỗi luồng SSE ({exc}), đang nối lại.")
-            if not self._stop_event.is_set():
+            if not stop_event.is_set():
                 self._emit(self.on_status_change, False, "Đang nối lại VPS...")
-                self._stop_event.wait(2.0)
+                stop_event.wait(2.0)
 
-    def _stream_once(self) -> None:
+    def _stream_once(self, stop_event: threading.Event, attempt: int = 0) -> bool:
+        """Return True only when a refreshed session is ready for immediate retry."""
         stream_session = requests.Session()
         stream_session.headers.update(self.session.headers)
+        version = self._auth_version
         stream_session.cookies.update(self.session.cookies)
         with self._stream_lock:
+            if stop_event.is_set():
+                stream_session.close()
+                return False
             self._stream_session = stream_session
         try:
             with stream_session.get(
                 f"{self.base_url}/api/pc/stream", stream=True, timeout=(6, 40)
             ) as response:
+                if stop_event.is_set():
+                    return False
                 if response.status_code == 401:
-                    if not self._try_relogin():
-                        self._expire_auth()
-                    return
+                    return self._recover_auth(version, attempt, stop_event)
                 if response.status_code != 200:
                     raise requests.HTTPError(f"HTTP {response.status_code}")
 
@@ -426,43 +474,44 @@ class ConvitconVPSClient:
                 event_name = "message"
                 data_lines: list[str] = []
                 for raw_line in response.iter_lines(chunk_size=256, decode_unicode=True):
-                    if self._stop_event.is_set():
-                        return
+                    if stop_event.is_set():
+                        return False
                     if raw_line is None:
                         continue
                     line = raw_line.strip("\r")
                     if not line:
                         if data_lines:
-                            self._dispatch_event(event_name, "\n".join(data_lines))
+                            self._dispatch_event(event_name, "\n".join(data_lines), stop_event)
                         event_name = "message"
                         data_lines.clear()
                     elif line.startswith("event:"):
                         event_name = line.partition(":")[2].strip()
                     elif line.startswith("data:"):
                         data_lines.append(line.partition(":")[2].lstrip())
+                return False
         finally:
             stream_session.close()
             with self._stream_lock:
                 if self._stream_session is stream_session:
                     self._stream_session = None
 
-    def _dispatch_event(self, event_name: str, raw_data: str) -> None:
+    def _dispatch_event(self, event_name: str, raw_data: str, stop_event: threading.Event | None = None) -> None:
         try:
             payload = json.loads(raw_data)
         except (TypeError, ValueError):
             self._log(f"Bỏ qua SSE {event_name}: JSON lỗi.")
             return
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or self._closed or (stop_event and stop_event.is_set()):
             return
 
         if event_name == "connected":
-            self.fetch_my_channels()
+            self._read_my_channels(stop_event)
         elif event_name == "channels_updated":
             channels = payload.get("channels")
             if isinstance(channels, list):
                 self._emit(self.on_channels_updated, [item for item in channels if isinstance(item, dict)])
             else:
-                self.fetch_my_channels()
+                self._read_my_channels(stop_event)
         elif event_name == "video_ready":
             video_id = extract_youtube_video_id(str(payload.get("url") or payload.get("video_id") or ""))
             if not video_id:

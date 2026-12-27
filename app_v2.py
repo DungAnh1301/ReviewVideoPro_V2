@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -70,7 +71,7 @@ APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from core import cloud_sync, hardware_manager
+from core import cloud_sync, hardware_manager, vps_login
 from core.api_pool import (
     DEFAULT_API_POOL_GID,
     DEFAULT_API_POOL_SHEET_ID,
@@ -1739,11 +1740,41 @@ class UpdateDownloadWorker(QThread):
 
 
 class _ConvitconBridge(QObject):
-    status = Signal(bool, str)
-    channels = Signal(list)
-    video_ready = Signal(dict)
-    auth_expired = Signal(str)
-    log_line = Signal(str)
+    """Send network results to Qt only while the originating login is current."""
+
+    delivered = Signal(object, tuple)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.active = True
+        self.delivered.connect(self._deliver)
+
+    def _deliver(self, callback, args):
+        if self.active:
+            callback(*args)
+
+    def forward(self, callback):
+        def send(*args):
+            if self.active:
+                try:
+                    self.delivered.emit(callback, args)
+                except RuntimeError:
+                    # Qt can already be shutting down when a network timeout ends.
+                    pass
+        return send
+
+    def run(self, fn, on_done):
+        done = self.forward(on_done)
+
+        def work():
+            try:
+                result = fn()
+            except Exception as exc:
+                done(None, str(exc))
+            else:
+                done(result, "")
+
+        threading.Thread(target=work, name="ReviewVideoV2-VPS", daemon=True).start()
 
 
 _WEB_STATES = {
@@ -1845,23 +1876,13 @@ class ReviewVideoV2Window(QMainWindow):
         self.v2_settings = self._load_v2_settings()
         self._worker: V2PipelineWorker | None = None
         self._bg_workers: list[QThread] = []
-        self._vps_client = ConvitconVPSClient()
-        self._vps_bridge = _ConvitconBridge(self)
-        self._vps_bridge.status.connect(self._on_convitcon_status)
-        self._vps_bridge.channels.connect(self._on_convitcon_channels)
-        self._vps_bridge.video_ready.connect(self._on_convitcon_video_ready)
-        self._vps_bridge.auth_expired.connect(self._on_convitcon_auth_expired)
-        self._vps_bridge.log_line.connect(self._append_run_log)
-        self._vps_client.on_status_change = self._vps_bridge.status.emit
-        self._vps_client.on_channels_updated = self._vps_bridge.channels.emit
-        self._vps_client.on_new_video = self._vps_bridge.video_ready.emit
-        self._vps_client.on_auth_expired = self._vps_bridge.auth_expired.emit
-        self._vps_client.on_log = self._vps_bridge.log_line.emit
-        self._vps_logged_in = False
-        self._vps_channels: list[dict[str, Any]] = []
-        self._vps_channels_scan_complete = False
+        self._vps_login_path = self.data_dir / "convitcon_login.dpapi"
+        self._vps_remembered = bool(self.v2_settings.get("convitcon_username") and self._vps_login_path.is_file())
+        self._vps_retry = QTimer(self)
+        self._vps_retry.setSingleShot(True)
+        self._vps_retry.timeout.connect(self._restore_convitcon_login)
+        self._new_convitcon_client()
         self._watch_auto_resume = False
-        self._pending_vps_videos: list[dict[str, Any]] = []
         self._api_pool_records: list[dict[str, Any]] = []
         self._avatar_cache: dict[str, QIcon] = {}
         self._avatar_inflight: set[str] = set()
@@ -1967,6 +1988,8 @@ class ReviewVideoV2Window(QMainWindow):
 
         self._refresh_all_views()
         if "--self-test" not in sys.argv:
+            if self._vps_remembered:
+                self._vps_retry.start(0)
             self._trigger_background_cloud_sync()
             self._trigger_background_api_pool_sync()
             self._trigger_background_filter_prewarm()
@@ -2274,89 +2297,188 @@ class ReviewVideoV2Window(QMainWindow):
         w.finished.connect(w.deleteLater)
         w.start()
 
+    def _new_convitcon_client(self) -> None:
+        self._vps_client = client = ConvitconVPSClient()
+        self._vps_bridge = bridge = _ConvitconBridge(self)
+        client.on_status_change = bridge.forward(self._on_convitcon_status)
+        client.on_channels_updated = bridge.forward(self._on_convitcon_channels)
+        client.on_new_video = bridge.forward(self._on_convitcon_video_ready)
+        client.on_auth_expired = bridge.forward(self._on_convitcon_auth_expired)
+        client.on_log = bridge.forward(self._append_run_log)
+        # The SSE connected event triggers the first scan. Fall back to HTTP if it is slow.
+        self._vps_scan_timer = QTimer(bridge)
+        self._vps_scan_timer.setSingleShot(True)
+        self._vps_scan_timer.timeout.connect(self._refresh_channel_pool)
+        self._vps_logged_in = False
+        self._vps_connecting = False
+        self._vps_paused = False
+        self._vps_channels: list[dict[str, Any]] = []
+        self._vps_channels_scan_complete = False
+        self._pending_vps_videos: list[dict[str, Any]] = []
+
+    def _close_convitcon_client(self) -> None:
+        if not self._vps_bridge.active:
+            return
+        self._vps_retry.stop()
+        self._vps_scan_timer.stop()
+        self._vps_bridge.active = False
+        self._vps_client.close()
+        self._vps_bridge.deleteLater()
+
+    def _update_convitcon_controls(self) -> None:
+        busy = self._vps_connecting
+        signed_in = self._vps_logged_in
+        editable = not (busy or signed_in or self._vps_remembered)
+        self.edt_convitcon_username.setEnabled(editable)
+        self.edt_convitcon_password.setEnabled(editable)
+        placeholder = "Đã đăng nhập" if signed_in else "Mật khẩu"
+        self.edt_convitcon_password.setPlaceholderText("Đã lưu đăng nhập" if self._vps_remembered else placeholder)
+        self.btn_convitcon_login.setEnabled(not busy and (not signed_in or self._vps_paused))
+        self.btn_convitcon_login.setText("Đang kết nối…" if busy else "🔌 Kết nối")
+        self.btn_convitcon_stop.setEnabled(signed_in and not self._vps_paused)
+        self.btn_convitcon_logout.setEnabled(signed_in or busy or self._vps_login_path.is_file())
+
+    def _restore_convitcon_login(self) -> None:
+        if not self._vps_remembered or self._vps_connecting or self._vps_logged_in or not self._vps_bridge.active:
+            return
+        try:
+            username, password = vps_login.load_login(self._vps_login_path)
+            if username != self.v2_settings.get("convitcon_username"):
+                raise ValueError("Saved VPS account changed")
+        except (OSError, ValueError):
+            self._vps_remembered = False
+            self._update_convitcon_controls()
+            self._on_convitcon_status(False, "Không đọc được đăng nhập đã lưu. Hãy nhập lại mật khẩu.")
+            return
+        self._login_convitcon(username, password, automatic=True)
+
     def _connect_convitcon_async(self) -> None:
+        if self._vps_connecting:
+            return
+        if self._vps_logged_in:
+            if self._vps_paused:
+                self._vps_paused = False
+                self._vps_client.start_watching()
+                self._update_convitcon_controls()
+                self._on_convitcon_status(True, "Đang nối lại luồng canh…")
+            return
+        if self._vps_remembered:
+            self._restore_convitcon_login()
+            return
         username = self.edt_convitcon_username.text().strip()
-        password = self.edt_convitcon_password.text()
+        password = self.edt_convitcon_password.text().strip()
         if not username or not password:
             QMessageBox.information(self, "Đăng nhập VPS", "Nhập tài khoản và mật khẩu web trước.")
             return
-        self.btn_convitcon_login.setEnabled(False)
-        self.btn_convitcon_login.setText("⏳ Đang kết nối")
+        self._login_convitcon(username, password, automatic=False)
 
-        def _login_and_scan():
-            login_result = self._vps_client.login(DEFAULT_SERVER_URL, username, password)
-            if not login_result[0]:
-                return login_result, False, [], ""
-            scan_ok, channels, scan_message = self._vps_client.fetch_my_channels_checked()
-            return login_result, scan_ok, channels, scan_message
+    def _login_convitcon(self, username: str, password: str, *, automatic: bool) -> None:
+        self._vps_retry.stop()
+        self._vps_connecting = True
+        self._update_convitcon_controls()
+        client = self._vps_client
 
         def _done(result, err):
-            self.btn_convitcon_login.setEnabled(True)
-            self.btn_convitcon_login.setText("🔌 Kết nối")
-            if err:
-                self.lbl_convitcon_status.setText(f"Lỗi kết nối: {err}")
-                QMessageBox.warning(self, "Lỗi kết nối VPS", str(err))
-                return
-            login_result, scan_ok, channels, scan_message = result or (
-                (False, "Không có phản hồi từ máy chủ."), False, [], ""
-            )
-            ok, message = login_result
-            self.lbl_convitcon_status.setText(str(message))
+            self._vps_connecting = False
+            ok, message = result or (False, err or "Không có phản hồi từ máy chủ.")
             if not ok:
-                QMessageBox.warning(self, "Đăng nhập VPS thất bại", str(message))
+                if automatic:
+                    self._on_convitcon_auth_expired(message)
+                else:
+                    self._update_convitcon_controls()
+                    self._on_convitcon_status(False, message)
+                    QMessageBox.warning(self, "Đăng nhập VPS thất bại", message)
                 return
             self._vps_logged_in = True
-            self._vps_channels_scan_complete = bool(scan_ok)
-            self._vps_channels = list(channels or []) if scan_ok else []
-            self._refresh_channels_table()
-            self.v2_settings["convitcon_username"] = username
-            self._save_v2_settings_file()
             self.edt_convitcon_password.clear()
-            self._vps_client.start_watching()
-            if scan_ok:
-                self.lbl_convitcon_status.setText(
-                    f"Đã kết nối · thấy {len(channels)} kênh trên web"
-                )
-                self._append_run_log(
-                    f"🔎 Đã quét Kho YouTube: thấy {len(channels)} kênh trên Convitcon."
-                )
-            else:
-                self.lbl_convitcon_status.setText(
-                    f"Đã kết nối · chưa quét được danh sách web ({scan_message})"
-                )
-                self._append_run_log(
-                    f"⚠️ Đăng nhập được nhưng chưa đọc được danh sách kênh Convitcon: {scan_message}"
-                )
-            self._append_run_log(f"🌐 Đã mở luồng canh {DEFAULT_SERVER_URL}.")
-            watched_ids = [int(ch["id"]) for ch in self.db.list_watched_channels()]
-            if scan_ok:
-                self._sync_watched_vps_channel_notes(watched_ids, remote_channels=channels)
+            if not automatic:
+                try:
+                    vps_login.save_login(self._vps_login_path, username, password)
+                    self.v2_settings["convitcon_username"] = username
+                    self._save_v2_settings_file()
+                    self._vps_remembered = True
+                except OSError:
+                    self._forget_convitcon_login()
+                    self._append_run_log("⚠️ Đã kết nối VPS nhưng không lưu được đăng nhập trên máy này.")
+            self._update_convitcon_controls()
+            self._on_convitcon_status(True, "Đã đăng nhập · đang quét Kho YouTube…")
+            self._vps_scan_timer.start(10000)
+            client.start_watching()
 
-        self._run_async(
-            _login_and_scan,
-            _done,
-        )
+        self._vps_bridge.run(lambda: client.login(DEFAULT_SERVER_URL, username, password), _done)
 
     def _stop_convitcon_stream(self) -> None:
+        self._vps_paused = True
         self._vps_client.stop_watching()
-        self.lbl_convitcon_status.setText("Đã ngắt luồng SSE. Phiên đăng nhập còn trong ứng dụng.")
+        self._update_convitcon_controls()
+        self.lbl_convitcon_status.setText("Tạm dừng canh. Bấm Kết nối để tiếp tục.")
+
+    def _forget_convitcon_login(self) -> bool:
+        self._vps_remembered = False
+        self.v2_settings["convitcon_username"] = ""
+        # Disable startup even if Windows temporarily prevents removal of the encrypted file.
+        cleared = True
+        try:
+            self._vps_login_path.unlink(missing_ok=True)
+        except OSError:
+            cleared = False
+        try:
+            self._save_v2_settings_file()
+        except OSError:
+            cleared = False
+        return cleared
+
+    def _logout_convitcon(self) -> None:
+        self._close_convitcon_client()
+        self._new_convitcon_client()
+        self.edt_convitcon_password.clear()
+        self.edt_convitcon_username.clear()
+        cleared = self._forget_convitcon_login()
+        self.tbl_channels.setEnabled(True)
+        self._refresh_channels_table()
+        self._update_convitcon_controls()
+        status = "Đã đăng xuất" if cleared else "Đã ngắt VPS. Không xóa được hết dữ liệu đăng nhập trên máy."
+        self._on_convitcon_status(False, status)
 
     def _on_convitcon_status(self, connected: bool, status: str) -> None:
-        label = getattr(self, "lbl_convitcon_status", None)
-        if label is not None:
-            label.setText(str(status))
-            color = "#34d399" if connected else "#fbbf24"
-            label.setStyleSheet(f"color:{color}; font-size:11px;")
+        if self._vps_paused:
+            return
+        if self._vps_logged_in and not self._vps_remembered:
+            status = f"{status} · Lưu đăng nhập thất bại, lần sau cần nhập lại."
+            connected = False
+        self.lbl_convitcon_status.setText(str(status))
+        color = "#34d399" if connected else "#fbbf24"
+        self.lbl_convitcon_status.setStyleSheet(f"color:{color}; font-size:11px;")
 
     def _on_convitcon_channels(self, channels: list[dict[str, Any]]) -> None:
+        if not self._vps_logged_in or self._vps_client.auth_expired:
+            return
+        self._vps_scan_timer.stop()
+        first_scan = not self._vps_channels_scan_complete
         self._vps_channels = list(channels or [])
         self._vps_channels_scan_complete = True
-        if hasattr(self, "tbl_channels"):
-            self._refresh_channels_table()
+        self._refresh_channels_table()
+        if first_scan:
+            self._append_run_log(f"🔎 Đã quét Kho YouTube: thấy {len(self._vps_channels)} kênh trên Convitcon.")
+            watched_ids = [int(ch["id"]) for ch in self.db.list_watched_channels()]
+            self._sync_watched_vps_channel_notes(watched_ids, remote_channels=self._vps_channels)
 
     def _on_convitcon_auth_expired(self, message: str) -> None:
-        self._vps_logged_in = False
-        self._on_convitcon_status(False, str(message))
+        rejected = self._vps_client.login_rejected
+        paused = self._vps_paused
+        self._close_convitcon_client()
+        self._new_convitcon_client()
+        if rejected:
+            if not self._forget_convitcon_login():
+                self._append_run_log("⚠️ Không xóa được đăng nhập VPS đã hết hiệu lực.")
+            message = "Tài khoản hoặc mật khẩu VPS đã thay đổi. Hãy đăng nhập lại."
+        elif not paused and self._vps_remembered:
+            self._vps_retry.start(30000)
+            message = "Chưa kết nối được VPS. Tự thử lại sau 30 giây."
+        self.tbl_channels.setEnabled(True)
+        self._refresh_channels_table()
+        self._update_convitcon_controls()
+        self._on_convitcon_status(False, message)
         self._append_run_log(f"🔒 {message}")
 
     def _sync_watched_vps_channel_notes(
@@ -2367,12 +2489,13 @@ class ReviewVideoV2Window(QMainWindow):
         target_ids = list(dict.fromkeys(int(channel_id) for channel_id in channel_ids if int(channel_id) > 0))
         if not target_ids:
             return
+        client = self._vps_client
 
         def _sync():
             channels = (
                 list(remote_channels)
                 if remote_channels is not None
-                else self._vps_client.fetch_my_channels()
+                else client.fetch_my_channels()
             )
             remote_by_id = {
                 str(item.get("channel_id") or "").strip().lower(): item
@@ -2400,7 +2523,7 @@ class ReviewVideoV2Window(QMainWindow):
                 desired_note = merge_v2_nicknames_into_note(current_note, nicknames)
                 if desired_note == current_note:
                     continue
-                ok, message = self._vps_client.update_channel_note(
+                ok, message = client.update_channel_note(
                     int(remote.get("id") or 0), remote_id, desired_note
                 )
                 results.append((local["name"], ok, message))
@@ -2414,7 +2537,7 @@ class ReviewVideoV2Window(QMainWindow):
                 prefix = "✅" if ok else "⚠️"
                 self._append_run_log(f"{prefix} Note VPS · {channel_name}: {message}")
 
-        self._run_async(_sync, _done)
+        self._vps_bridge.run(_sync, _done)
 
     def _on_channel_watch_item_changed(self, item: QTableWidgetItem) -> None:
         if self._refreshing_channels_table or item.column() != 7:
@@ -2472,12 +2595,12 @@ class ReviewVideoV2Window(QMainWindow):
             self._sync_watched_vps_channel_notes([channel_id])
             self.statusBar().showMessage(f"Đã bật Canh cho '{channel['name']}' trên {DEFAULT_SERVER_URL}.")
 
-        self._run_async(
-            lambda: self._vps_client.ensure_channel(channel_url),
-            _done,
-        )
+        client = self._vps_client
+        self._vps_bridge.run(lambda: client.ensure_channel(channel_url), _done)
 
     def _on_convitcon_video_ready(self, payload: dict[str, Any]) -> None:
+        if self._vps_paused:
+            return
         remote_id = str(payload.get("channel_id") or "").strip()
         channel = self.db.find_channel_by_vps_id(remote_id)
         if not channel:
@@ -3314,12 +3437,11 @@ class ReviewVideoV2Window(QMainWindow):
             if not ok:
                 self.statusBar().showMessage(f"Không quét được danh sách web: {message}", 5000)
                 return
-            self._on_convitcon_channels(channels)
             self.statusBar().showMessage(
                 f"Đã quét xong: thấy {len(channels)} kênh trên Convitcon.", 5000
             )
 
-        self._run_async(self._vps_client.fetch_my_channels_checked, _done)
+        self._vps_bridge.run(self._vps_client.fetch_my_channels_checked, _done)
 
     def _selected_channel_id(self) -> int:
         row = self.tbl_channels.currentRow()
@@ -4049,16 +4171,23 @@ class ReviewVideoV2Window(QMainWindow):
         self.btn_convitcon_login.setProperty("class", "btn-primary")
         self.btn_convitcon_login.clicked.connect(self._connect_convitcon_async)
         self.btn_convitcon_stop = QPushButton("⏹ Ngắt luồng")
+        self.btn_convitcon_stop.setToolTip("Tạm dừng canh đến khi kết nối lại hoặc mở lại V2.")
         self.btn_convitcon_stop.clicked.connect(self._stop_convitcon_stream)
+        self.btn_convitcon_logout = QPushButton("Đăng xuất")
+        self.btn_convitcon_logout.setToolTip("Ngắt canh và xóa đăng nhập VPS đã lưu trên máy này.")
+        self.btn_convitcon_logout.clicked.connect(self._logout_convitcon)
         watch_action_row.addWidget(self.btn_convitcon_login)
         watch_action_row.addWidget(self.btn_convitcon_stop)
+        watch_action_row.addWidget(self.btn_convitcon_logout)
         watch_action_row.addStretch()
         watch_v.addLayout(watch_action_row)
 
-        self.lbl_convitcon_status = QLabel("Chưa đăng nhập")
+        self.lbl_convitcon_status = QLabel("Đăng nhập một lần để V2 tự kết nối khi mở lại.")
         self.lbl_convitcon_status.setWordWrap(True)
         self.lbl_convitcon_status.setStyleSheet("color:#94a3b8; font-size:11px;")
         watch_v.addWidget(self.lbl_convitcon_status)
+        if hasattr(self, "_vps_login_path"):
+            self._update_convitcon_controls()
         grid.addWidget(gb_watch, 2, 0)
 
         # ── SOFTWARE UPDATE ──
@@ -4879,8 +5008,8 @@ class ReviewVideoV2Window(QMainWindow):
                 pass
 
     def closeEvent(self, event) -> None:
+        self._close_convitcon_client()
         self._wait_async_workers(2000)
-        self._vps_client.close()
         super().closeEvent(event)
 
 
