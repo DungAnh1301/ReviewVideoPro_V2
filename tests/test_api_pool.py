@@ -117,6 +117,33 @@ class ApiPoolTests(unittest.TestCase):
         self.assertNotEqual(changed["api_pool_selected_id"], "xc")
         self.assertEqual(pool.apply_api_pool_entries([XC], changed)["api_pool_selected_id"], "xc")
 
+    def test_xingchi_priority_uses_versions_and_preserves_sources_and_key_boundaries(self):
+        shared = {**XC, "model": "extra, gpt-6.1-sol, gpt-6.3-astra, gpt-6.2-sol, other"}
+        sources = [shared, {**XC, "id": "other-key", "api": "different"},
+                   {**XC, "id": "other-path", "url": XC["url"] + "/other"}, {**ROW, "model": "sol, astra"}]
+        snapshot = pool.apply_api_pool_entries(sources)
+        records = snapshot["api_pool_records"]
+        groups = pool.api_choice_groups(records)
+        self.assertEqual([len(g) for g in groups], [5, 1, 1, 1, 1])
+        self.assertEqual([r["model"] for r in groups[0]],
+                         ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "extra", "other"])
+        self.assertEqual(snapshot["api_pool_selected_id"], records[2]["id"])
+        self.assertEqual(pool.source_row(records[2])["model"], shared["model"])
+        picked = pool.apply_api_pool_entry(records[1], snapshot)
+        self.assertEqual(picked["codex_preferred_model"], "gpt-6.3-astra")
+        self.assertEqual(picked["codex_api_keys"], [XC["api"]])
+
+    def test_xingchi_selection_survives_removing_one_model_only_on_its_own_key(self):
+        sol = {**XC, "id": "sol", "model": "gpt-6.1-sol"}
+        astra = {**XC, "id": "astra", "model": "gpt-6.3-astra"}
+        other = {**sol, "id": "other", "api": "different"}
+        before = pool.apply_api_pool_entries([sol, astra, other])
+        self.assertEqual(before["api_pool_selected_id"], "astra")
+        after = pool.apply_api_pool_entries([other, sol], before)
+        self.assertEqual(after["api_pool_selected_id"], "sol")
+        missing = pool.apply_api_pool_entries([other], before)
+        self.assertEqual(missing["api_pool_selected_id"], "astra")
+
     def test_reenabled_row_cannot_silently_change_model(self):
         before = pool.apply_api_pool_entries([XC])
         disabled = pool.apply_api_pool_entries([], before)

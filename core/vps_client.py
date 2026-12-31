@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import requests
 
 DEFAULT_SERVER_URL = "https://convitcon.cv"
+DEFAULT_CHANNEL_NOTE = "Dự bị"
 _CHANNEL_RETRY_SECONDS = 30
 _VIDEO_ID_RE = re.compile(r"(?:youtube(?:-nocookie)?\.com/(?:watch\?.*?v=|embed/|v/|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})")
 _TRANSIENT_ERRORS = (
@@ -38,16 +39,8 @@ def extract_youtube_video_id(value: str) -> str:
     return match.group(1) if match else ""
 
 
-def merge_v2_nicknames_into_note(existing_note: str, nicknames: list[str]) -> str:
-    """Keep the web note and replace the Nick section managed by ReviewVideo V2."""
-    base, marker, _managed = str(existing_note or "").partition("V2 Nick:")
-    if marker:
-        base = base.rstrip()
-        if base.endswith("|"):
-            base = base[:-1].rstrip()
-    else:
-        base = base.strip()
-
+def format_v2_nicknames(nicknames: list[str], limit: int = 255) -> str:
+    """Fit complete, distinct nicknames in the web note, in assignment order."""
     clean_names: list[str] = []
     seen: set[str] = set()
     for value in nicknames:
@@ -57,32 +50,38 @@ def merge_v2_nicknames_into_note(existing_note: str, nicknames: list[str]) -> st
             seen.add(key)
             clean_names.append(name)
 
-    if not clean_names:
-        return base[:255]
-
-    separator = " | " if base else ""
-    prefix = "V2 Nick: "
-    available = 255 - len(base) - len(separator)
-    if available <= len(prefix):
-        return base[:255]
-
     selected: list[str] = []
     for name in clean_names:
-        candidate = prefix + ", ".join([*selected, name])
-        if len(candidate) > available:
+        if len(", ".join([*selected, name])) > limit:
             break
         selected.append(name)
 
-    if not selected:
-        return base[:255]
-
-    managed = prefix + ", ".join(selected)
+    managed = ", ".join(selected)
     omitted = len(clean_names) - len(selected)
-    if omitted:
+    if managed and omitted:
         overflow = f", +{omitted}"
-        if len(managed) + len(overflow) <= available:
+        if len(managed) + len(overflow) <= limit:
             managed += overflow
-    return f"{base}{separator}{managed}"
+    return managed
+
+
+def merge_v2_nicknames_into_note(existing_note: str, nicknames: list[str], *, previous_nick_note: str = "") -> str:
+    """Use plain nicknames for default notes, preserving any hand-written web label."""
+    current = str(existing_note or "").strip()
+    base = re.split(r"(?:^|\|\s*)V2 Nick:", current, maxsplit=1)[0].strip()
+    if previous_nick_note and current == previous_nick_note:
+        base = DEFAULT_CHANNEL_NOTE
+
+    plain = format_v2_nicknames(nicknames)
+    if not plain:
+        return DEFAULT_CHANNEL_NOTE if base in ("", "DeviceNoName", DEFAULT_CHANNEL_NOTE) else base[:255]
+    if base in ("", "DeviceNoName", DEFAULT_CHANNEL_NOTE, plain):
+        return plain
+
+    # A real label needs a delimiter so a future sync can retain it verbatim.
+    prefix = f"{base} | V2 Nick: "
+    suffix = format_v2_nicknames(nicknames, 255 - len(prefix))
+    return prefix + suffix if suffix else base[:255]
 
 
 class ConvitconVPSClient:
@@ -110,6 +109,8 @@ class ConvitconVPSClient:
         self._worker_thread: threading.Thread | None = None
         self._stream_session: requests.Session | None = None
         self._stream_lock = threading.Lock()
+        self.stream_since = 0
+        self.stream_generation = 0
         self._reconnect_delay = 0
         self._channels_lock = threading.RLock()
         self._scan_event: threading.Event | None = None
@@ -274,6 +275,37 @@ class ConvitconVPSClient:
     def fetch_my_channels_checked(self) -> tuple[bool, list[dict[str, Any]], str]:
         return self._read_my_channels()
 
+    def fetch_channel_schedules_checked(self) -> tuple[bool, dict[str, dict[str, Any]], str]:
+        """Read upload forecasts using the current login and its normal recovery."""
+        response = self._authenticated_request("/api/channel_schedules")
+        if self._closed or self.auth_expired:
+            return False, {}, "Đã dừng đọc giờ đăng dự kiến."
+        if response is None:
+            return False, {}, "Không đọc được giờ đăng dự kiến từ VPS."
+        if response.status_code == 404:
+            return False, {}, "Máy chủ chưa hỗ trợ giờ đăng dự kiến (HTTP 404)."
+        if response.status_code != 200:
+            return False, {}, f"Không đọc được giờ đăng dự kiến (HTTP {response.status_code})."
+        if getattr(response, "history", None):
+            return False, {}, "Máy chủ chuyển hướng yêu cầu giờ đăng dự kiến."
+        try:
+            data = response.json()
+        except ValueError:
+            return False, {}, "Máy chủ trả giờ đăng dự kiến không đúng định dạng JSON."
+        if self._closed or self.auth_expired:
+            return False, {}, "Đã dừng đọc giờ đăng dự kiến."
+        if not isinstance(data, dict):
+            return False, {}, "Máy chủ trả giờ đăng dự kiến không đúng định dạng."
+        for channel_id, schedule in data.items():
+            if (
+                not isinstance(channel_id, str)
+                or not re.fullmatch(r"UC[A-Za-z0-9_-]{10,}", channel_id)
+                or not isinstance(schedule, dict)
+                or not isinstance(schedule.get("slot_text"), str)
+            ):
+                return False, {}, "Máy chủ trả giờ đăng dự kiến không đúng định dạng."
+        return True, data, ""
+
     def request_channel_sync(self, *, initial: bool = False) -> None:
         """Coalesce the login timer and SSE scans without blocking video delivery."""
         with self._channels_lock:
@@ -393,16 +425,27 @@ class ConvitconVPSClient:
         name_hint: str = "",
         *,
         allow_name_fallback: bool = True,
+        resolved_ids: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         identity = cls._channel_identity(url_or_handle)
+        match = cls._find_channel_record(channels, identity)
+        if match is not None:
+            return match
+        resolved_id = (resolved_ids or {}).get(identity, "")
+        if resolved_id:
+            match = cls._find_channel_record(channels, cls._channel_identity(resolved_id))
+            if match is not None:
+                return match
         fallback_name = name_hint if allow_name_fallback else ""
         return cls._find_channel_record(channels, identity, fallback_name)
 
-    def add_channel(self, url_or_handle: str, note: str = "DeviceNoName") -> tuple[bool, str]:
+    def add_channel(self, url_or_handle: str, note: str = DEFAULT_CHANNEL_NOTE) -> tuple[bool, str]:
         channel_url = str(url_or_handle or "").strip()
         if not channel_url:
             return False, "Nhập link hoặc @handle kênh YouTube."
-        clean_note = str(note or "DeviceNoName").strip() or "DeviceNoName"
+        clean_note = str(note or DEFAULT_CHANNEL_NOTE).strip() or DEFAULT_CHANNEL_NOTE
+        if clean_note == "DeviceNoName":
+            clean_note = DEFAULT_CHANNEL_NOTE
         payload = {"url": channel_url, "note": clean_note}
         response = self._authenticated_request("/api/pc/add_channel", payload=payload, timeout=20)
         if response is None:
@@ -449,7 +492,7 @@ class ConvitconVPSClient:
         )
 
     def ensure_channel(
-        self, url_or_handle: str, note: str = "DeviceNoName"
+        self, url_or_handle: str, note: str = DEFAULT_CHANNEL_NOTE
     ) -> tuple[bool, dict[str, Any] | None, str]:
         if not self._channel_identity(url_or_handle):
             return False, None, "Không nhận diện được kênh YouTube từ link đã nhập."
@@ -457,7 +500,7 @@ class ConvitconVPSClient:
         ok, channels, message = self._read_my_channels()
         if not ok:
             return False, None, message
-        existing = self.find_matching_channel(channels, url_or_handle, note)
+        existing = self.find_matching_channel(channels, url_or_handle, allow_name_fallback=False)
         if existing is not None:
             return True, existing, "Kênh đã có trên VPS."
 
@@ -469,7 +512,7 @@ class ConvitconVPSClient:
             return True, dict(self._last_channel_record), add_message
         refreshed_ok, refreshed, refresh_message = self._read_my_channels()
         if refreshed_ok:
-            existing = self.find_matching_channel(refreshed, url_or_handle, note)
+            existing = self.find_matching_channel(refreshed, url_or_handle, allow_name_fallback=False)
             if existing is not None:
                 return True, existing, add_message
         return False, None, refresh_message or "Kênh đã thêm nhưng chưa đọc lại được bản ghi VPS."
@@ -492,6 +535,7 @@ class ConvitconVPSClient:
     def stop_watching(self, timeout: float = 0.0) -> None:
         with self._stream_lock:
             self._stop_event.set()
+            self.stream_generation += 1
             stream_session = self._stream_session
             worker = self._worker_thread
         if stream_session is not None:
@@ -562,6 +606,11 @@ class ConvitconVPSClient:
                 if response.status_code != 200:
                     raise requests.HTTPError(f"HTTP {response.status_code}")
 
+                with self._stream_lock:
+                    if stop_event.is_set():
+                        return False
+                    self.stream_since = int(time.time())
+                    self.stream_generation += 1
                 response.encoding = "utf-8"
                 event_name = "message"
                 data_lines: list[str] = []
@@ -622,4 +671,10 @@ class ConvitconVPSClient:
                     return
                 self._seen_video_ids.add(video_id)
             payload.setdefault("video_id", video_id)
+            if stop_event is not None:
+                # Attach the local connection identity before crossing the queued Qt bridge.
+                with self._stream_lock:
+                    if stop_event.is_set():
+                        return
+                    payload["_stream_generation"] = self.stream_generation
             self._emit(self.on_new_video, dict(payload))

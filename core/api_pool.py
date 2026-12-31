@@ -54,6 +54,41 @@ def model_names(value: Any) -> list[str]:
     return list(dict.fromkeys(m.strip() for m in re.split(r"[,;\r\n]+", _clean(value)) if m.strip()))
 
 
+def _xingchi_priority(row: dict[str, Any]) -> tuple[int, int, int]:
+    """Prefer newer Astra/Sol versions. Keep unrecognized models in Sheet order."""
+    model = _clean(row.get("model")).lower()
+    match = re.fullmatch(r"(?:gpt-(\d{1,4})\.(\d{1,4})-)?(astra|sol)", model)
+    if not match:
+        return (1, 0, 0)
+    major, minor, family = match.groups()
+    return (-int(major or 0), -int(minor or 0), 0 if family == "astra" else 1)
+
+
+def _xingchi_identity(row: dict[str, Any]) -> tuple[str, str] | None:
+    if row.get("provider") != "xingchi" or not row.get("url") or not row.get("api"):
+        return None
+    url = urlparse(row["url"].rstrip("/"))
+    return url._replace(netloc=url.netloc.lower()).geturl(), row["api"]
+
+
+def api_choice_groups(records: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """One choice per Xingchi endpoint/key. Keep the physical rows for edits and requests."""
+    groups = []
+    xingchi = {}
+    for row in records:
+        identity = _xingchi_identity(row)
+        if identity is None:
+            groups.append([row])
+            continue
+        if identity not in xingchi:
+            xingchi[identity] = []
+            groups.append(xingchi[identity])
+        xingchi[identity].append(row)
+    for group in xingchi.values():
+        group.sort(key=_xingchi_priority)
+    return groups
+
+
 def normalize_api_pool_entry(entry: dict[str, Any]) -> dict[str, str]:
     """Validate the four GUI fields without putting credentials in errors or labels."""
     row = {k: _clean(entry.get(k)) for k in (*_FIELDS, "id", "status")}
@@ -291,10 +326,20 @@ def _resolve_selection(cfg: dict[str, Any], rows: list[dict[str, str]]) -> str:
     missing = cfg.pop("api_pool_missing_model", None)
     provider = _clean(cfg.get("codex_provider")) or "xingchi"
     if not selected:
-        first = next((r for r in rows if r["provider"] == provider), rows[0] if rows else {})
+        choices = [group[0] for group in api_choice_groups(rows)]
+        first = next((r for r in choices if r["provider"] == provider), choices[0] if choices else {})
         return first.get("id", "")
     old_rows = cfg.get("api_pool_records") or []
     old = next((r for r in old_rows if r.get("id") == selected), None)
+    # A grouped choice survives removal of its representative while a sibling
+    # from the previous selection is still enabled on the same endpoint and key.
+    identity = _xingchi_identity(old or {})
+    if identity:
+        previous = [r["model"] for r in old_rows if _xingchi_identity(r) == identity]
+        current = [r for r in rows if _xingchi_identity(r) == identity]
+        if (len(previous) > 1 and any(r["model"] in previous for r in current)
+                and not any(r["id"] == selected and r["model"] == old["model"] for r in current)):
+            return min(current, key=_xingchi_priority)["id"]
     # Keep a missing single-model row's legacy ID, but remember which model it
     # meant. A different model under the same ID must not become the preference.
     if old and old.get("status") != "local" and _explicit_id(source_row(old)) == selected:
@@ -361,6 +406,10 @@ def apply_api_pool_entries(entries: list[dict[str, Any]], cfg: dict[str, Any] | 
         group = [r for r in rows if r["provider"] == provider]
         if group:
             primary = chosen if chosen in group else group[0]
+            if provider == "xingchi":
+                identity = _xingchi_identity(primary)
+                candidates = [r for r in group if _xingchi_identity(r) == identity]
+                primary = min([primary, *candidates], key=_xingchi_priority)
             compatible = [r["api"] for r in group if (r["url"], r["model"]) == (primary["url"], primary["model"])]
             updated[prefix + "_api_key"] = primary["api"]
             updated[prefix + "_api_keys"] = list(dict.fromkeys([primary["api"], *compatible]))

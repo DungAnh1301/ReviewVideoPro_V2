@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import zipfile
 from datetime import datetime
+from importlib.metadata import distribution
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -131,12 +132,35 @@ def version_metadata(version: str, repo: str) -> str:
     return json.dumps({"version": version, "github_repo": repo}, ensure_ascii=False, indent=2) + "\n"
 
 
+def language_update_files() -> list[tuple[str, Path]]:
+    """Older updaters preserve runtime/ and vendor/ and do not install new requirements."""
+    files = []
+    for name in ("langdetect", "six"):
+        package = distribution(name)
+        for item in package.files or ():
+            arc = item.as_posix()
+            if item.name in {"LICENSE", "NOTICE"}:
+                arc = f"licenses/{name}/{item.name}"
+            elif not (arc == "six.py" or arc == "langdetect/utils/messages.properties"
+                      or re.fullmatch(r"langdetect/(?:utils/)?\w+\.py", arc)
+                      or re.fullmatch(r"langdetect/profiles/[a-z-]+", arc)):
+                continue
+            files.append((arc, Path(item.locate())))
+    required = {"six.py", "langdetect/detector_factory.py", "langdetect/utils/messages.properties",
+                "langdetect/profiles/fr", "langdetect/profiles/vi", "licenses/six/LICENSE",
+                "licenses/langdetect/LICENSE", "licenses/langdetect/NOTICE"}
+    missing = required - {arc for arc, path in files if path.is_file()}
+    if missing:
+        raise RuntimeError(f"Thiếu tệp nhận diện ngôn ngữ trong gói cập nhật: {sorted(missing)}")
+    return files
+
+
 def build_release(version: str, notes: str = "", repo: str = DEFAULT_REPO) -> tuple[Path, Path]:
     ver = version.strip().lstrip("vV")
     if not re.fullmatch(r"\d+(\.\d+){1,3}", ver):
         raise ValueError(f"Phiên bản không hợp lệ: {version!r}")
 
-    entries = iter_app_files()
+    entries = iter_app_files() + language_update_files()
     validate_entries(entries)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)

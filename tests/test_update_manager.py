@@ -6,6 +6,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -225,6 +227,57 @@ class UpdaterTests(unittest.TestCase):
 
 
 class PackagingRulesTests(unittest.TestCase):
+    def test_update_supports_subtitles_without_installed_language_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(build_release, "OUT_DIR", root):
+                package, _ = build_release.build_release("2.0.8")
+            with zipfile.ZipFile(package) as archive:
+                for info, _ in updater.safe_members(archive):
+                    archive.extract(info, root)
+            code = """
+import sys, os
+sys.path.insert(0, os.getcwd())
+from core.source_language import detect_text_language
+assert detect_text_language('Aujourd’hui nous allons découvrir les merveilles du monde ensemble.') == 'fr'
+"""
+            subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", code],
+                           cwd=root, check=True, timeout=30)
+
+    def test_installed_updater_can_start_action_story_with_legacy_data_directory(self):
+        # v2.0.3 skips all of data/ including its Python modules. Reproduce the
+        # installed file selection and import in a fresh interpreter, not the
+        # checkout where data/bkt_db.py is already the compatibility shim.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "data"
+            legacy.mkdir()
+            (legacy / "__init__.py").write_text("", encoding="utf-8")
+            (legacy / "bkt_db.py").write_text("raise AssertionError('legacy DB code loaded')", encoding="utf-8")
+            with zipfile.ZipFile(root / "code.zip", "w") as archive:
+                for name, source in build_release.iter_app_files():
+                    if name.endswith(".py"):
+                        archive.write(source, name)
+            with zipfile.ZipFile(root / "code.zip") as archive:
+                for info, relative in updater.safe_members(archive):
+                    self.assertNotEqual(relative.parts[0], "data")
+                    archive.extract(info, root)
+            code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+import app_v2
+from core import bkt_db, v2_pipeline_worker, v2_auto_uploader, action_story_output
+from review_engine import action_story, action_story_source, action_story_planner, action_story_voice
+assert Path(app_v2.__file__).resolve().parent == Path.cwd()
+assert Path(bkt_db.__file__).resolve().parents[1] == Path.cwd()
+assert app_v2.BKTDatabase is v2_pipeline_worker.BKTDatabase is v2_auto_uploader.BKTDatabase is bkt_db.BKTDatabase
+assert app_v2.DuplicateActionStoryJob is bkt_db.DuplicateActionStoryJob
+"""
+            run = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", code], cwd=root,
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_release_files_exclude_secrets_and_include_required_modules(self):
         entries = build_release.iter_app_files()
         build_release.validate_entries(entries)

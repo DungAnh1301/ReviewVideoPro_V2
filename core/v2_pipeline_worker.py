@@ -14,17 +14,28 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
-from core import cancel_manager
+from core import cancel_manager, post_status
 from core.config_manager import load_config, save_config
-from core.v2_auto_uploader import StreamingTikTokUploader, auto_upload_job_parts
-from core.v2_frame_sub_renderer import MIN_BKT_UPLOAD_SEC, _probe_video_info, compute_fast_chop_ranges, render_v2_final_parts
-from core.bkt_db import BKTDatabase, DEFAULT_PART_DELAY_SEC
+from core.downloader_processor import DownloaderProcessor, MembersOnlyVideoError
+from core.fast_chop_source import SourcePrefetch, prepare_fast_chop_source
+from core.source_language import allow_subtitles, source_language
+from review_engine.title_hook_ai import generate_viral_post_pack
+from core.v2_auto_uploader import StreamingTikTokUploader, auto_upload_job_parts, load_saved_upload_caption
+from core.v2_frame_sub_renderer import (
+    MIN_BKT_UPLOAD_SEC, _parse_srt_to_cues, _probe_video_info, compute_fast_chop_ranges,
+    prepare_frame_assets, render_v2_final_parts,
+)
+from core.bkt_db import BKTDatabase
 from review_engine.ai_preflight import plan_routes
+from review_engine.review_features import CURRENT_MODE, analysis_enabled
 
 
 def _safe_slug(text: str, max_len: int = 44) -> str:
@@ -112,6 +123,8 @@ class V2PipelineWorker(QThread):
         parent=None,
         job_source_filter: str | None = None,
         deferred_accounts: set[int] | None = None,
+        allowed_job_ids: set[int] | None = None,
+        deferred_job_ids: set[int] | None = None,
     ):
         super().__init__(parent)
         self.db = db
@@ -120,10 +133,14 @@ class V2PipelineWorker(QThread):
         self.auto_upload = bool(auto_upload)
         self.job_source_filter = str(job_source_filter or "").strip() or None
         self.deferred_accounts = deferred_accounts
+        self.allowed_job_ids = allowed_job_ids
+        self.deferred_job_ids = deferred_job_ids
         self._stop_flag = False
         self.current_job_id: int = 0
         self._aborted_job_ids: set[int] = set()
         self._active_streamer: StreamingTikTokUploader | None = None
+        self._download_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ChopPrefetch")
+        self._prefetch: SourcePrefetch | None = None
 
     def cancel_single_job(self, job_id: int) -> bool:
         """Hủy tức thì 1 bài đang chạy khi người dùng xóa bài đó khỏi danh sách hàng đợi (không làm sập hàng đợi)."""
@@ -131,6 +148,9 @@ class V2PipelineWorker(QThread):
 
         jid = int(job_id)
         self._aborted_job_ids.add(jid)
+        ahead = self._prefetch
+        if ahead and ahead.job_id == jid:
+            ahead.stop.set()
         if jid == self.current_job_id:
             try:
                 cancel_manager.request_cancel()
@@ -145,6 +165,9 @@ class V2PipelineWorker(QThread):
 
     def request_stop(self) -> None:
         self._stop_flag = True
+        ahead = self._prefetch
+        if ahead:
+            ahead.stop.set()
         try:
             cancel_manager.request_cancel()
         except Exception:
@@ -154,6 +177,168 @@ class V2PipelineWorker(QThread):
             import threading
             threading.Thread(target=st.abort, daemon=True).start()
         self.log_line.emit("⏹️ Đã gửi yêu cầu dừng hàng đợi sau tác vụ hiện tại...")
+
+    def _next_job(self, *, preview_only=False):
+        return self.db.claim_next_pending_job(
+            os.getpid(), self.job_source_filter, self.deferred_accounts,
+            allowed_job_ids=self.allowed_job_ids,
+            deferred_job_ids=(self.deferred_job_ids or set()) | self._aborted_job_ids,
+            enforce_group_daily=self.auto_upload, preview_only=preview_only,
+        )
+
+    def _job_motif(self, job, account):
+        channel_id = job.get("channel_id") or account.get("channel_id")
+        channel = self.db.get_channel(int(channel_id)) if channel_id else None
+        config = channel["config"] if channel else account["config"]
+        mode = str(config.get("work_mode") or job.get("work_mode") or "review").strip().lower()
+        return config, mode, channel["name"] if channel else "Motip Nick"
+
+    def _prefetch_next_source(self):
+        """Invoked by the uploader only when it reaches the last unposted Part."""
+        if self._stop_flag or self._prefetch or cancel_manager.is_cancelled():
+            return
+        try:
+            job = self._next_job(preview_only=True)
+            if not job:
+                return
+            account = self.db.get_account(job["account_id"])
+            if not account or self._job_motif(job, account)[1] != "fast_chop":
+                return
+            jid = int(job["id"])
+            url = str(job["source_url"]).strip()
+            root = self.output_root / "_fast_chop_tmp"
+            if (root / f"job_{jid}" / "source_original_1080p.mp4").exists():
+                return
+            # Probing a previous render belongs to the worker, never to the upload thread.
+            if job.get("output_dir") or job.get("mp4_parts_json") not in (None, "", "[]"):
+                return
+            if self._stop_flag or jid in self._aborted_job_ids or cancel_manager.is_cancelled():
+                return
+            self.log_line.emit(f"📥 [Băm Nhanh] Đang đăng Part cuối · tải trước nguồn Job #{jid}.")
+            self._prefetch = SourcePrefetch(self._download_pool, root, jid, url, self.log_line.emit)
+        except Exception as exc:
+            self.log_line.emit(f"⚠️ [Băm Nhanh] Bỏ qua tải trước ({type(exc).__name__}).")
+
+    def _discard_prefetch(self):
+        if self._prefetch:
+            self._prefetch.discard()
+            self._prefetch = None
+
+    def _chop_download(self, job, raw_mp4, on_metadata, on_audio):
+        url = str(job["source_url"]).strip()
+        ahead = self._prefetch
+        if ahead and (ahead.job_id != job["id"] or ahead.url != url):
+            self._discard_prefetch()
+        elif ahead:
+            self._prefetch = None
+            try:
+                info = ahead.take(raw_mp4, on_metadata)
+                self.log_line.emit(f"⚡ [Băm Nhanh] Dùng nguồn đã tải trước của Job #{ahead.job_id}.")
+                return info
+            except MembersOnlyVideoError:
+                raise
+            except Exception as exc:
+                cancel_manager.check_cancelled()
+                self.log_line.emit(f"⚠️ [Băm Nhanh] Tải trước lỗi ({type(exc).__name__}), tải lại nguồn.")
+        return prepare_fast_chop_source(
+            url, raw_mp4, log=self.log_line.emit, on_metadata_ready=on_metadata, on_audio_ready=on_audio,
+        )
+
+    def _prepare_fast_chop(self, llm, job, cfg, raw_mp4, speed):
+        """Start independent work as soon as the selected streams are known."""
+        split = dict(
+            split_parts=int(cfg.get("split_parts") or 0), speed=speed,
+            trim_start_sec=float(cfg.get("trim_start_sec", 5) or 0.0),
+            trim_end_sec=float(cfg.get("trim_end_sec", 10) or 0.0),
+        )
+        llm.set_route_session(None)
+        started = time.monotonic()
+        with (TemporaryDirectory(dir=raw_mp4.parent, prefix="cuts_") as cut_dir,
+              ThreadPoolExecutor(max_workers=3, thread_name_prefix="ChopPrep") as pool):
+            frame = pool.submit(prepare_frame_assets, cfg["frame_sub"], raw_mp4.parent / "frame")
+            tag_request = title_images = early_cuts = None
+            selected = {}
+
+            def make_tags(title, language):
+                return generate_viral_post_pack(
+                    llm=llm, job_dir=raw_mp4.parent, source_title=title, source_language=language,
+                )
+
+            def draw_titles(title, duration):
+                # Only estimate the count; silence detection needs the audio stream.
+                count = len(compute_fast_chop_ranges(total_dur=duration, **split))
+                frame.result().prepare_title(title, count)
+
+            def metadata_ready(metadata):
+                nonlocal tag_request, title_images, selected, early_cuts
+                selected = metadata
+                early_cuts = None
+                title = str(metadata.get("title") or "").strip()
+                if not title or tag_request is not None:
+                    return
+                key = (title, source_language(metadata))
+                tag_request = (key, pool.submit(copy_context().run, make_tags, *key))
+                duration = float(metadata.get("duration") or 0)
+                if duration > 0:
+                    title_images = pool.submit(draw_titles, title, duration)
+                self.log_line.emit("⚡ [Băm Nhanh] Đang chuẩn bị hashtag AI và khung hình song song.")
+
+            def audio_ready(filename, track):
+                nonlocal early_cuts
+                early_cuts = None
+                duration = float(selected.get("duration") or track.get("duration") or 0)
+                if duration <= 0:
+                    return
+                # yt-dlp removes this track after muxing. Link it without copying audio bytes.
+                audio = Path(cut_dir) / Path(filename).name
+                try:
+                    audio.hardlink_to(filename)
+                except OSError:
+                    return  # Retry the scan on the merged MP4.
+                task = pool.submit(compute_fast_chop_ranges, total_dur=duration, src_path=audio, **split)
+                early_cuts = (duration, source_language(selected), task)
+
+            info = self._chop_download(
+                job, raw_mp4, metadata_ready, audio_ready if split["split_parts"] != 1 else None,
+            )
+            cancel_manager.check_cancelled()
+            title = str(info.get("title") or "").strip()
+            if not title and not job.get("output_dir"):
+                title = str(job.get("title") or "").strip()
+            if not title:
+                metadata = DownloaderProcessor.get_video_info(str(job["source_url"]).strip())
+                title = str(metadata.get("title") or "").strip()
+            if not title:
+                raise RuntimeError("Thiếu tiêu đề gốc của video nguồn.")
+            language = source_language(info)
+            duration = float(info.get("duration") or DownloaderProcessor.probe_duration_sec(str(raw_mp4)) or 0)
+            if tag_request is None:
+                metadata_ready(dict(info, title=title, duration=0))
+            if early_cuts and early_cuts[:2] == (duration, language):
+                ranges = early_cuts[2].result()
+            else:
+                ranges = compute_fast_chop_ranges(total_dur=duration, src_path=raw_mp4, **split)
+
+            # A retry can select different audio. Only the final source determines the published tags.
+            tag_key, pending_tags = tag_request
+            pack = pending_tags.result()
+            if tag_key != (title, language):
+                cancel_manager.check_cancelled()
+                pack = make_tags(title, language)
+            if title_images:
+                title_images.result()
+            assets = frame.result()
+        cancel_manager.check_cancelled()
+        self.log_line.emit(
+            f"🗣️ [Băm Nhanh] Tắt phụ đề · tiếng gốc: {language or 'chưa rõ'} · tiêu đề nguồn: {title}"
+        )
+        label = "1 Part" if len(ranges) == 1 else f"{len(ranges)} Part, tìm khoảng nghỉ âm thanh quanh mốc chia đều"
+        self.log_line.emit(
+            f"✂️ [Băm Nhanh] Chuẩn bị {time.monotonic() - started:.1f}s · Tổng {duration:.1f}s → {label}: "
+            + " | ".join(f"P{i}({a:.1f}s–{b:.1f}s nguồn · {(b-a)/speed:.1f}s sau tốc độ)"
+                         for i, (a, b) in enumerate(ranges, 1))
+        )
+        return title, self._clean_hashtags(pack["hashtags"]), ranges, assets
 
     def _sync_runtime_ai_config(self) -> str:
         """Read the GUI backend. Each AI request receives its own current AGY model."""
@@ -182,7 +367,7 @@ class V2PipelineWorker(QThread):
         cap = str(pipe_res.get("tiktok_caption") or "").strip()
         if not title and cap:
             title = re.sub(r"\s+#\S+", "", cap).strip()
-        if not tags and cap:
+        if not tags and cap and "hashtags" not in pipe_res and "tiktok_hashtags" not in pipe_res:
             found = re.findall(r"#\S+", cap)
             tags = " ".join(found)
         return title, tags
@@ -256,6 +441,96 @@ class V2PipelineWorker(QThread):
                     srt = str(srts[0])
         return mp4, srt
 
+    def _run_action_story_job(self, pipe, job: dict, acc: dict, cfg: dict, do_upload: bool) -> None:
+        from core.action_story_output import (ActionStoryRevisionRequired, action_checkpoint, action_settings,
+                                              read_manifest, settings_key)
+        from core.review_soundtrack import story_settings
+        from review_engine.action_story import request_revision
+        from review_engine.action_story_source import check_final_frames
+
+        if cfg.get('export_mode') == 'capcut_draft':
+            raise ValueError('Action Story AI cần MP4 để kiểm tra thời lượng. Hãy chọn xuất MP4 trong Motip.')
+        jid, aid = int(job['id']), int(job['account_id'])
+        source = job['source_url'].strip()
+        if not source or len(source.splitlines()) != 1:
+            raise ValueError('Mỗi việc Action Story AI cần đúng một video nguồn.')
+        settings = action_settings(source, cfg)
+        count = settings['split_parts']
+        folder = (self.output_root / _safe_slug(acc['name'], 32) / f"job_{jid}_story_{settings_key(settings)}").resolve()
+        if job.get('output_dir'):
+            previous = Path(job['output_dir']).resolve()
+            old = read_manifest(previous)
+            if old.get('work_mode') == 'action_story' and old.get('settings') == settings:
+                folder = previous
+            elif old.get('uploaded_parts'):
+                raise RuntimeError('Loạt đã đăng một phần. Khôi phục Motip cũ để tiếp tục đúng kế hoạch.')
+        audio_mix = story_settings(cfg)
+        manifest = action_checkpoint(folder, jid, aid, settings, audio_mix=audio_mix)
+        if manifest.get('uploaded_parts') and manifest.get('audio_mix') != audio_mix:
+            self.log_line.emit('🎧 Action Story AI · Giữ bản âm thanh của loạt đã đăng một phần.')
+        resume = len(manifest['parts'])
+        if job.get('_watch_upload_only') and resume < count:
+            raise RuntimeError('Không đủ MP4 đã lưu để đăng tiếp bài Canh. Muốn render lại, hãy dán link thủ công.')
+        self.db.update_job_stage(jid, 'rendering', output_dir=str(folder), mp4_parts=manifest['parts'])
+        self.queue_changed.emit()
+        self.log_line.emit(f"🎬 Action Story AI · {count} Part ở {settings['final_speed']:.2f}×. "
+                           f"Đã kiểm tra lại {resume} tệp, mỗi tệp phải dài hơn 01:30.")
+        if resume < count:
+            preflight_ai_route_for_job(pipe, self._sync_runtime_ai_config(), self.log_line.emit,
+                                       force=True, require_vision=True)
+        for _ in range(1 + 2 * (count - resume)):
+            if resume >= count:
+                break
+            cancel_manager.check_cancelled()
+            try:
+                parts = pipe.run_action_story_parts(source, cfg, folder, resume_count=resume)
+            except ActionStoryRevisionRequired as exc:
+                # The master check already recorded the failed Part and its repair request.
+                self.log_line.emit(f'Action Story AI · Sửa thời lượng bản dựng. {exc}')
+                continue
+            if len(parts) != count or any(p['part_index'] != i for i, p in enumerate(parts, 1)):
+                raise RuntimeError('Kế hoạch Action Story AI sai số lượng hoặc thứ tự Part.')
+            for part in parts[resume:]:
+                cancel_manager.check_cancelled()
+                self.log_line.emit(f"🎨 Đóng khung Part {part['part_index']}/{count}, giữ nguyên tốc độ bản dựng.")
+                try:
+                    render_v2_final_parts(
+                        source_mp4=part['output_mp4'], output_dir=folder, frame_cfg=cfg.get('frame_sub') or {},
+                        title_text=part['title'], hashtags_text=self._clean_hashtags(part['hashtags']),
+                        srt_path=part['srt_path'], word_cues=part['word_cues'], job_id=jid, account_id=aid,
+                        action_manifest=manifest, action_expected_sec=part['expected_sec'],
+                        action_visual_check=lambda path: check_final_frames(pipe.llm, path, part))
+                except ActionStoryRevisionRequired as exc:
+                    request_revision(folder, part['part_index'], exc)
+                    self.log_line.emit(f'Action Story AI · Sửa lại Part {part["part_index"]}. {exc}')
+                    resume = len(manifest['parts'])
+                    break
+                self.db.update_job_stage(jid, 'rendering', mp4_parts=manifest['parts'],
+                                         title=manifest['title'], hashtags=manifest['hashtags'])
+                self.queue_changed.emit()
+            else:
+                break
+
+        cancel_manager.check_cancelled()
+        if len(manifest['parts']) != count:
+            raise RuntimeError('Chưa đủ MP4 Action Story AI đã kiểm tra.')
+        self.db.update_job_stage(jid, 'uploading' if do_upload else 'rendered', title=manifest['title'],
+                                 hashtags=manifest['hashtags'], mp4_parts=manifest['parts'])
+        self.queue_changed.emit()
+        if do_upload:
+            ok, msg = auto_upload_job_parts(
+                db=self.db, job_id=jid, account=acc, parts=manifest['parts'], caption_text=manifest['caption'],
+                gpm_api_url=str(self.v2_settings.get('gpm_api_url') or 'http://127.0.0.1:13600'),
+                expressvpn_cli=str(self.v2_settings.get('expressvpn_cli') or ''),
+                chrome_scale=float(self.v2_settings.get('chrome_scale') or 0.8),
+                hide_desktop2=bool(self.v2_settings.get('hide_chrome_desktop2', False)),
+                manifest_path=folder / 'manifest.json', action_parts=manifest['action_parts'], log_cb=self.log_line.emit)
+            if not ok:
+                raise RuntimeError(f'Auto-Up thất bại, các MP4 vẫn ở {folder}. {msg}')
+        if jid in self._aborted_job_ids or not self.db.mark_job_completed_strict(jid, aid, str(folder)):
+            raise InterruptedError('Việc đã dừng hoặc không còn trong hàng đợi.')
+        self.log_line.emit(f'✅ Hoàn tất {count} Part Action Story AI tại {folder}')
+
     def run(self) -> None:
         root_logger = logging.getLogger()
         if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
@@ -269,6 +544,7 @@ class V2PipelineWorker(QThread):
 
         done_cnt = 0
         fail_cnt = 0
+        skip_cnt = 0
         try:
             cancel_manager.reset_cancel()
             ai_backend = self._sync_runtime_ai_config()
@@ -282,7 +558,7 @@ class V2PipelineWorker(QThread):
 
             while not self._stop_flag:
                 cancel_manager.reset_cancel()
-                job = self.db.claim_next_pending_job(os.getpid(), self.job_source_filter, self.deferred_accounts)
+                job = self._next_job()
                 if not job:
                     break
                 jid = int(job["id"])
@@ -303,29 +579,49 @@ class V2PipelineWorker(QThread):
 
                 acc_name = str(acc["name"])
                 # LUÔN đọc trực tiếp Motip MỚI NHẤT từ Kênh YouTube tại thời điểm chạy (không dùng config cũ lúc bấm thêm!)
-                ch_id = job.get("channel_id") or acc.get("channel_id")
-                ch_obj = self.db.get_channel(int(ch_id)) if ch_id else None
-                cfg = ch_obj["config"] if ch_obj else acc["config"]
-                ch_label = ch_obj["name"] if ch_obj else "Motip Nick"
+                cfg, wmode, ch_label = self._job_motif(job, acc)
+                if wmode != "fast_chop":
+                    self._discard_prefetch()
                 frame_cfg = cfg.get("frame_sub") or {}
-                wmode = str(cfg.get("work_mode") or job.get("work_mode") or "review").strip().lower()
+                subtitles_enabled = (wmode != "fast_chop" and bool(frame_cfg.get("sub_enabled", True))
+                                     and str(cfg.get("subtitle_mode") or "original").strip().lower() != "off")
+                if not subtitles_enabled:
+                    frame_cfg = {**frame_cfg, "sub_enabled": False}
+                    cfg = {**cfg, "frame_sub": frame_cfg}
                 export_mode = str(cfg.get("export_mode") or "mp4_auto_up").strip().lower()
                 is_capcut_draft = (export_mode == "capcut_draft")
                 do_upload_this = self.auto_upload and (export_mode == "mp4_auto_up")
 
                 self.log_line.emit(f"═══ [Job #{jid} | Kênh: {ch_label} → Nick: {acc_name} | {wmode.upper()}] {url} ═══")
+                mode_token = CURRENT_MODE.set(wmode)
                 try:
+                    if wmode == 'action_story':
+                        self._run_action_story_job(pipe, job, acc, cfg, do_upload_this)
+                        done_cnt += 1
+                        self.queue_changed.emit()
+                        continue
+                    if job.get('output_dir'):
+                        from core.action_story_output import read_manifest
+
+                        previous = read_manifest(Path(job['output_dir']))
+                        if previous.get('work_mode') == 'action_story':
+                            if previous.get('uploaded_parts'):
+                                raise RuntimeError('Đã đăng một phần Action Story AI. Khôi phục Motip để tiếp tục loạt.')
+                            job = dict(job, output_dir='', mp4_parts_json='')
                     # -1. ANTI-DISCONNECT CHECKPOINT: If MP4 Parts were ALREADY rendered on disk, skip AI & GPU Render!
                     existing_parts, existing_out_dir = self._find_existing_rendered_parts(job)
+                    if job.get('_watch_upload_only') and (not existing_parts or is_capcut_draft):
+                        raise RuntimeError('Không đủ MP4 đã lưu để đăng tiếp bài Canh. Muốn render lại, hãy dán link thủ công.')
                     if existing_parts and not is_capcut_draft:
+                        self._discard_prefetch()
                         if do_upload_this:
                             t_saved = str(job.get("title") or "").strip()
                             g_saved = self._clean_hashtags(job.get("hashtags") or "")
-                            cap_saved = f"{t_saved} {g_saved}".strip()
-                            if not cap_saved and existing_out_dir:
-                                cap_f = Path(existing_out_dir) / "caption.txt"
-                                if cap_f.is_file():
-                                    cap_saved = cap_f.read_text(encoding="utf-8", errors="ignore").strip()
+                            cap_saved = load_saved_upload_caption(
+                                f"{t_saved} {g_saved}",
+                                Path(existing_out_dir) / "manifest.json" if existing_out_dir else None,
+                                jid,
+                            )
                             self.log_line.emit(
                                 f"♻️ [Chống Dis — Đăng Tiếp] Phát hiện đã có sẵn {len(existing_parts)} Part MP4 trên ổ cứng → "
                                 f"Bỏ qua AI & Render (0s), nhảy thẳng sang bật VPN + Chrome GPM đăng tiếp!"
@@ -337,10 +633,10 @@ class V2PipelineWorker(QThread):
                                 job_id=jid,
                                 account=acc,
                                 parts=existing_parts,
+                                on_last_part=self._prefetch_next_source if wmode == "fast_chop" else None,
                                 caption_text=cap_saved,
                                 gpm_api_url=str(self.v2_settings.get("gpm_api_url") or "http://127.0.0.1:13600"),
                                 expressvpn_cli=str(self.v2_settings.get("expressvpn_cli") or ""),
-                                part_delay_sec=int(cfg.get("part_delay_sec") or DEFAULT_PART_DELAY_SEC),
                                 chrome_scale=float(self.v2_settings.get("chrome_scale", 0.80) or 0.80),
                                 hide_desktop2=bool(self.v2_settings.get("hide_chrome_desktop2", False)),
                                 manifest_path=(Path(existing_out_dir) / "manifest.json" if existing_out_dir else None),
@@ -356,70 +652,23 @@ class V2PipelineWorker(QThread):
                         self.queue_changed.emit()
                         continue
 
-                    # 0. FAST CHOP MODE (0 AI — 1-Pass GPU Direct Chop!)
+                    # Băm keeps the original video and uses AI only for hashtags.
                     if wmode == "fast_chop":
-                        from core.downloader_processor import DownloaderProcessor
-
                         tmp_chop_dir = self.output_root / "_fast_chop_tmp" / f"job_{jid}"
                         tmp_chop_dir.mkdir(parents=True, exist_ok=True)
-                        raw_mp4 = tmp_chop_dir / "source_1080p.mp4"
-                        self.log_line.emit(f"⚡ [Băm Nhanh 0-AI] Đang tải thẳng video 1080p (16 luồng)...")
-                        dl_info = DownloaderProcessor.download_high_res_video(url, str(raw_mp4)) or {}
-                        if not raw_mp4.is_file():
-                            raise RuntimeError("Không tải được file video gốc 1080p để băm nhanh.")
-
-                        title_txt = str(dl_info.get("title") or "").strip() or f"Video_{jid}"
-                        tags_txt = "#fyp #viral #trending"
-                        full_caption = f"{title_txt} {tags_txt}".strip()
-                        total_dur = float(dl_info.get("duration") or DownloaderProcessor.probe_duration_sec(str(raw_mp4)) or 0.0)
-                        trim_s = float(cfg.get("trim_start_sec", 5) or 0.0)
-                        trim_e = float(cfg.get("trim_end_sec", 10) or 0.0)
-                        n_parts_cfg = int(cfg.get("split_parts") or 0)
-                        chop_spd = float(cfg.get("final_speed") or 1.05)
-                        chop_ranges = compute_fast_chop_ranges(
-                            total_dur=total_dur,
-                            split_parts=n_parts_cfg,
-                            trim_start_sec=trim_s,
-                            trim_end_sec=trim_e,
-                            src_path=raw_mp4,
-                            speed=chop_spd,
+                        raw_mp4 = tmp_chop_dir / "source_original_1080p.mp4"
+                        chop_spd = max(0.5, min(2.0, float(cfg.get("final_speed") or 1.05)))
+                        title_txt, tags_txt, chop_ranges, assets = self._prepare_fast_chop(
+                            pipe.llm, job, cfg, raw_mp4, chop_spd,
                         )
                         if do_upload_this:
                             for idx_r, (ra, rb) in enumerate(chop_ranges, start=1):
-                                est_p_dur = (rb - ra) / max(0.5, chop_spd)
+                                est_p_dur = (rb - ra) / chop_spd
                                 if est_p_dur < MIN_BKT_UPLOAD_SEC:
                                     raise RuntimeError(
                                         f"🚨 [Bảo Vệ BKT 1 Phút] Video gốc sau cắt đầu/đuôi & tốc độ {chop_spd:.2f}x chỉ đạt {est_p_dur:.1f}s (< 60.5s) ở Part {idx_r} — dừng ngay để bảo vệ Nick BKT!"
                                     )
-                        self.log_line.emit(
-                            f"✂️ [Băm Nhanh 0-AI] Tổng {total_dur:.1f}s | Cắt đầu {trim_s:.0f}s · Cắt đuôi {trim_e:.0f}s → "
-                            f"Băm {len(chop_ranges)} Part (khớp khoảng lặng): "
-                            + " | ".join(f"P{i+1}({a:.1f}s–{b:.1f}s)" for i, (a, b) in enumerate(chop_ranges))
-                        )
-
-                        # Optional subtitles ONLY if enabled in Tab 2
-                        srt_path = ""
-                        word_cues = None
-                        if bool(frame_cfg.get("sub_enabled", True)):
-                            try:
-                                srt_cand = tmp_chop_dir / "source.srt"
-                                pipe._try_fetch_youtube_srt(url, srt_cand)
-                                if srt_cand.is_file() and srt_cand.stat().st_size > 20:
-                                    srt_path = str(srt_cand)
-                                    self.log_line.emit("📝 [Băm Nhanh] Đã tải phụ đề YouTube gốc (0.2s).")
-                                else:
-                                    from core.voice_engine import VoiceEngine
-                                    core_cfg = load_config()
-                                    self.log_line.emit("🎯 [Băm Nhanh] YouTube không có sub → chạy GPU Whisper căn từng từ...")
-                                    word_cues = VoiceEngine.extract_word_aligned_cues(
-                                        str(raw_mp4),
-                                        language=str(cfg.get("country_locale") or "en-US"),
-                                        model_size=str(core_cfg.get("whisper_model", "small")),
-                                        device=str(core_cfg.get("whisper_device", "auto")),
-                                    )
-                            except Exception as sub_exc:
-                                self.log_line.emit(f"⚠️ [Băm Nhanh] Bỏ qua phụ đề ({sub_exc}).")
-
+                        full_caption = f"{title_txt} {tags_txt}".strip()
                         prev_out_dir = str(job.get("output_dir") or "").strip()
                         job_out_dir = Path(prev_out_dir) if (prev_out_dir and os.path.isdir(prev_out_dir)) else (
                             self.output_root / _safe_slug(acc_name, 32) / f"job_{jid}_{_safe_slug(title_txt, 36)}"
@@ -439,12 +688,12 @@ class V2PipelineWorker(QThread):
                             self.queue_changed.emit()
                             streamer = StreamingTikTokUploader(
                                 db=self.db,
+                                on_last_part=self._prefetch_next_source,
                                 job_id=jid,
                                 account=acc,
                                 caption_text=full_caption,
                                 gpm_api_url=str(self.v2_settings.get("gpm_api_url") or "http://127.0.0.1:13600"),
                                 expressvpn_cli=str(self.v2_settings.get("expressvpn_cli") or ""),
-                                part_delay_sec=int(cfg.get("part_delay_sec") or DEFAULT_PART_DELAY_SEC),
                                 log_cb=self.log_line.emit,
                                 chrome_scale=float(self.v2_settings.get("chrome_scale", 0.80) or 0.80),
                                 hide_desktop2=bool(self.v2_settings.get("hide_chrome_desktop2", False)),
@@ -452,21 +701,21 @@ class V2PipelineWorker(QThread):
                             self._active_streamer = streamer
                             streamer.start_prewarm()
 
+                        render_start = time.monotonic()
                         try:
                             v2_out = render_v2_final_parts(
                                 source_mp4=raw_mp4,
+                                prepared_assets=assets,
                                 output_dir=job_out_dir,
                                 frame_cfg=frame_cfg,
                                 title_text=title_txt,
                                 hashtags_text=tags_txt,
-                                srt_path=srt_path,
-                                word_cues=word_cues,
                                 split_parts=len(chop_ranges),
                                 job_id=jid,
                                 account_id=aid,
                                 on_part_ready=(streamer.push_part if streamer else None),
                                 custom_ranges=chop_ranges,
-                                speed=float(cfg.get("final_speed") or 1.05),
+                                speed=chop_spd,
                                 mirror=bool(cfg.get("random_mirror", False)),
                                 volume_pct=min(250.0, float(cfg.get("final_volume_pct") or 100.0)),
                             )
@@ -476,6 +725,9 @@ class V2PipelineWorker(QThread):
                             raise
 
                         parts = list(v2_out["parts"])
+                        self.log_line.emit(
+                            f"⏱ [Băm Nhanh] Render {len(parts)} Part mất {time.monotonic() - render_start:.1f}s."
+                        )
                         out_dir_str = str(v2_out["output_dir"])
                         self.db.update_job_stage(
                             jid,
@@ -513,8 +765,6 @@ class V2PipelineWorker(QThread):
                     sources_list = [ln.strip() for ln in url.splitlines() if ln.strip()] or [url]
                     auto_extra = int(cfg.get("auto_channel_extra_count") or 0)
                     if auto_extra > 0 and sources_list and sources_list[0].lower().startswith("http"):
-                        from core.downloader_processor import DownloaderProcessor
-
                         self.log_line.emit(f"🎲 [Tự Gom Cùng Kênh V1] Giữ Link #1 làm Hook chính — tìm ngẫu nhiên thêm +{auto_extra} video cùng kênh...")
                         extra_urls = DownloaderProcessor.fetch_random_channel_videos(
                             seed_url=sources_list[0],
@@ -536,15 +786,13 @@ class V2PipelineWorker(QThread):
                     if wmode == "condense":
                         cond_kw = dict(
                             duration_percent=float(cfg.get("duration_percent") or 35),
-                            subtitle_mode=str(cfg.get("subtitle_mode") or "original"),
+                            subtitle_mode="original" if subtitles_enabled else "off",
                             country_locale=str(cfg.get("country_locale") or "en-US"),
                             output_mode=out_mode_p,
                             skip_master_mp4=is_capcut_draft,
                             final_speed=float(cfg.get("final_speed") or 1.20),
                             final_volume_pct=float(cfg.get("final_volume_pct") or 100),
                             random_mirror=bool(cfg.get("random_mirror", True)),
-                            title_style=str(cfg.get("title_style") or ""),
-                            title_custom_prompt=str(cfg.get("title_custom_prompt") or ""),
                             max_quality_ai=bool(cfg.get("max_quality_ai", True)),
                             split_parts=(int(cfg.get("split_parts") or 0) if is_capcut_draft else 0),
                         )
@@ -554,6 +802,7 @@ class V2PipelineWorker(QThread):
                             pipe_res = pipe.run_condense_full(source=sources_list[0], **cond_kw)
                     elif wmode == "documentary":
                         pipe_res = pipe.run_documentary_full(
+                            subtitles_enabled=subtitles_enabled,
                             source=sources_list[0],
                             voice_id=eff_vid,
                             voice_provider=v_prov,
@@ -569,7 +818,14 @@ class V2PipelineWorker(QThread):
                             split_parts=(int(cfg.get("split_parts") or 0) if is_capcut_draft else 0),
                         )
                     else:
+                        if analysis_enabled('review'):
+                            pipe.begin_queued_render()
+                            self.log_line.emit("🎬 [Review AI] Đối chiếu hình ảnh và lời thoại, chọn cảnh theo lời kể.")
                         rev_kw = dict(
+                            subtitles_enabled=subtitles_enabled,
+                            angle_hint=str(cfg.get('review_angle') or '').strip(),
+                            review_audio={k: cfg[k] for k in ('review_music', 'review_music_trim_db', 'review_effects')
+                                          if k in cfg},
                             voice_id=eff_vid,
                             voice_provider=v_prov,
                             duration_percent=float(cfg.get("duration_percent") or 30),
@@ -581,10 +837,9 @@ class V2PipelineWorker(QThread):
                             final_speed=float(cfg.get("final_speed") or 1.20),
                             final_volume_pct=float(cfg.get("final_volume_pct") or 1000),
                             keep_original_audio=bool(cfg.get("keep_original_audio", False)),
-                            original_audio_volume_pct=float(cfg.get("original_audio_volume_pct") or 15),
+                            original_audio_volume_pct=float(cfg['original_audio_volume_pct']
+                                                            if cfg.get('original_audio_volume_pct') not in (None, '') else 15),
                             random_mirror=bool(cfg.get("random_mirror", True)),
-                            title_style=str(cfg.get("title_style") or ""),
-                            title_custom_prompt=str(cfg.get("title_custom_prompt") or ""),
                             max_quality_ai=bool(cfg.get("max_quality_ai", True)),
                             split_parts=(int(cfg.get("split_parts") or 0) if is_capcut_draft else 0),
                         )
@@ -594,9 +849,19 @@ class V2PipelineWorker(QThread):
                             pipe_res = pipe.run_full(source=sources_list[0], **rev_kw)
 
                     if is_capcut_draft:
-                        draft_dir = str((pipe_res or {}).get("capcut_draft_path") or (pipe_res or {}).get("capcut_draft_dir") or (pipe_res or {}).get("output_dir") or "capcut_draft")
-                        self.db.update_job_stage(jid, status="rendered", output_dir=draft_dir)
-                        self.db.mark_job_completed_strict(jid, aid, draft_dir)
+                        result = pipe_res or {}
+                        draft_dir = str(result.get("capcut_draft_path") or result.get("capcut_draft_dir")
+                                        or result.get("output_dir") or "").strip()
+                        cancel_manager.check_cancelled()
+                        if analysis_enabled('review'):
+                            if not post_status.is_capcut_draft(draft_dir):
+                                raise RuntimeError('Review AI chưa xuất đủ tệp dự án CapCut.')
+                            pipe.finish_queued_render()
+                        title_txt, tags_txt = self._extract_caption_parts(result)
+                        if jid in self._aborted_job_ids or not self.db.mark_capcut_completed(
+                            jid, aid, draft_dir, title=title_txt, hashtags=tags_txt,
+                        ):
+                            raise RuntimeError("Không thể xác nhận tác vụ xuất CapCut cho nick này.")
                         self.log_line.emit(f"📦 [Job #{jid}] Đã xuất dự án CapCut PC tại: {draft_dir}")
                         done_cnt += 1
                         self.queue_changed.emit()
@@ -606,25 +871,40 @@ class V2PipelineWorker(QThread):
                     if not master_mp4 or not os.path.isfile(master_mp4):
                         raise RuntimeError("ReviewPipeline không xuất được file MP4 master để đóng khung V2.")
 
-                    # Extract exact GPU Whisper word-level Karaoke cues if subtitles are enabled & not already present
-                    word_cues = (pipe_res or {}).get("word_cues")
-                    if bool(frame_cfg.get("sub_enabled", True)) and not word_cues:
-                        try:
-                            from core.voice_engine import VoiceEngine
+                    original = source_language(pipe_res)
+                    subtitles_enabled = subtitles_enabled and pipe_res.get("subtitles_enabled", True)
+                    word_cues = pipe_res.get("word_cues")
+                    if wmode == "condense":
+                        # Keep the proofread transcript on the edited clock, including repeated hooks.
+                        word_cues = pipe_res.get("mapped_cues") or word_cues
+                    elif wmode == "review" and subtitles_enabled and original and original != "vi" and not word_cues:
+                        from core.voice_engine import VoiceEngine
+                        from core.v2_frame_sub_renderer import review_karaoke_cues
 
-                            self.log_line.emit("🎯 [Karaoke Sub] Đang căn khớp từng từ bằng GPU Whisper (0 token AI)...")
+                        try:
                             core_cfg = load_config()
-                            whisper_src = str((pipe_res or {}).get("whisper_audio_path") or master_mp4)
-                            word_cues = VoiceEngine.extract_word_aligned_cues(
-                                whisper_src,
-                                language=str(cfg.get("country_locale") or "en-US"),
+                            whisper = VoiceEngine.extract_word_aligned_cues(
+                                str(pipe_res.get("whisper_audio_path") or master_mp4), language="",
                                 model_size=str(core_cfg.get("whisper_model", "small")),
                                 device=str(core_cfg.get("whisper_device", "auto")),
                             )
-                            if word_cues:
-                                self.log_line.emit(f"✅ [Karaoke Sub] Đã căn khớp từng từ ({len(word_cues)} câu) chuẩn CapCut!")
-                        except Exception as w_exc:
-                            self.log_line.emit(f"⚠️ [Karaoke Sub] Không chạy được Whisper căn từng từ ({w_exc}) — dùng mốc SRT dự phòng.")
+                            word_cues = review_karaoke_cues(
+                                srt_path, whisper, pipe_res.get('segment_manifest'), float(pipe_res.get('final_speed') or 1.0)
+                            )
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            self.log_line.emit(f"⚠️ [Phụ đề] Lỗi căn từ ({exc}), kiểm tra bản SRT.")
+
+                    if subtitles_enabled:
+                        word_cues = word_cues or _parse_srt_to_cues(srt_path)
+                        subtitles_enabled = allow_subtitles(word_cues, original, log=self.log_line.emit)
+                    if subtitles_enabled:
+                        timed = sum(bool(cue.get("words")) for cue in word_cues)
+                        self.log_line.emit(f"📝 [Phụ đề] Tiếng gốc {original} · {len(word_cues)} câu · {timed} câu có mốc từng từ.")
+                    else:
+                        srt_path, word_cues = "", None
+                        frame_cfg = {**frame_cfg, "sub_enabled": False}
 
                     title_txt, tags_txt = self._extract_caption_parts(pipe_res or {})
                     full_caption = f"{title_txt} {tags_txt}".strip()
@@ -669,7 +949,7 @@ class V2PipelineWorker(QThread):
                                         segment_manifest=seg_man,
                                         num_parts=req_split,
                                         playback_speed=float(cfg.get("final_speed") or 1.0),
-                                        target_language="English",
+                                        target_language=original or "the source language",
                                         word_cues=word_cues,
                                         video_title=title_txt,
                                         min_part_sec=DEFAULT_MIN_PART_SEC,
@@ -700,15 +980,16 @@ class V2PipelineWorker(QThread):
                             caption_text=full_caption,
                             gpm_api_url=str(self.v2_settings.get("gpm_api_url") or "http://127.0.0.1:13600"),
                             expressvpn_cli=str(self.v2_settings.get("expressvpn_cli") or ""),
-                            part_delay_sec=int(cfg.get("part_delay_sec") or DEFAULT_PART_DELAY_SEC),
                             log_cb=self.log_line.emit,
                             chrome_scale=float(self.v2_settings.get("chrome_scale", 0.80) or 0.80),
                             hide_desktop2=bool(self.v2_settings.get("hide_chrome_desktop2", False)),
                         )
+                        self._active_streamer = streamer
                         streamer.start_prewarm()
 
                     try:
-                        self.log_line.emit(f"🎨 [Job #{jid}] Đang đóng Khung {frame_cfg.get('aspect_ratio','9:16')} + HDR + Sub Karaoke bằng GPU (cuốn chiếu từng Part)...")
+                        sub_label = "có phụ đề gốc" if subtitles_enabled else "tắt phụ đề"
+                        self.log_line.emit(f"🎨 [Job #{jid}] Đóng khung {frame_cfg.get('aspect_ratio','9:16')} bằng GPU · {sub_label}.")
                         v2_out = render_v2_final_parts(
                             source_mp4=master_mp4,
                             output_dir=job_out_dir,
@@ -723,6 +1004,11 @@ class V2PipelineWorker(QThread):
                             account_id=aid,
                             on_part_ready=(streamer.push_part if streamer else None),
                         )
+                        if analysis_enabled('review'):
+                            cancel_manager.check_cancelled()
+                            if not v2_out.get('parts') or not all(Path(p).is_file() for p in v2_out['parts']):
+                                raise RuntimeError('Review AI chưa xuất đủ file MP4.')
+                            pipe.finish_queued_render()
                     except Exception:
                         if streamer:
                             streamer.abort()
@@ -756,13 +1042,29 @@ class V2PipelineWorker(QThread):
                     done_cnt += 1
                     self.queue_changed.emit()
 
+                except MembersOnlyVideoError as exc:
+                    self._active_streamer = None
+                    if jid in self._aborted_job_ids or not self.db.get_job(jid):
+                        self.queue_changed.emit()
+                        continue
+                    self.db.update_job_stage(jid, status="skipped", error_msg=str(exc), owner_pid=0)
+                    self.log_line.emit(
+                        f"⏭️ [Job #{jid}] Bỏ qua — video chỉ dành cho hội viên, "
+                        "cookie YouTube hiện tại chưa có quyền xem. Chuyển sang video tiếp theo."
+                    )
+                    skip_cnt += 1
+                    self.queue_changed.emit()
                 except InterruptedError:
                     self._active_streamer = None
                     if jid in self._aborted_job_ids or not self.db.get_job(jid):
                         self.queue_changed.emit()
                         continue
-                    self.db.update_job_stage(jid, status="pending", error_msg="", owner_pid=0)
-                    self.log_line.emit(f"⏹️ [Job #{jid}] Đã tạm dừng, đưa về trạng thái chờ.")
+                    if job.get('source_kind') == 'watch':
+                        self.db.interrupt_watch_job(jid)
+                        self.log_line.emit(f"⏹️ [Job #{jid}] Đã dừng bài Canh. Bài này sẽ không tự chạy lại.")
+                    else:
+                        self.db.update_job_stage(jid, status="pending", error_msg="", owner_pid=0)
+                        self.log_line.emit(f"⏹️ [Job #{jid}] Đã tạm dừng, đưa về trạng thái chờ.")
                     self.queue_changed.emit()
                     break
                 except Exception as exc:
@@ -776,11 +1078,16 @@ class V2PipelineWorker(QThread):
                     fail_cnt += 1
                     self.queue_changed.emit()
                 finally:
+                    CURRENT_MODE.reset(mode_token)
+                    if wmode == 'review':
+                        pipe.abort_queued_render()
                     self.current_job_id = 0
                     self._active_streamer = None
                 time.sleep(0.5)
 
             summary = f"Hoàn tất hàng đợi V2: {done_cnt} thành công, {fail_cnt} lỗi."
+            if skip_cnt:
+                summary = f"Hoàn tất hàng đợi V2: {done_cnt} thành công, {skip_cnt} bỏ qua, {fail_cnt} lỗi."
             self.log_line.emit(f"🏁 {summary}")
             self.finished_all.emit(summary)
         except Exception as fatal_exc:
@@ -791,6 +1098,8 @@ class V2PipelineWorker(QThread):
             self.log_line.emit(f"❌ {msg}")
             self.finished_all.emit(msg)
         finally:
+            self._discard_prefetch()
+            self._download_pool.shutdown(wait=False, cancel_futures=True)
             root_logger.removeHandler(qt_handler)
             if file_handler is not None:
                 try:

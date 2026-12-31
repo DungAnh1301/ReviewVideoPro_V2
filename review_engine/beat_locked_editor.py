@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import subprocess
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,7 @@ from core import cancel_manager
 from core.config_manager import atomic_write_json
 from core.font_manager import hex_to_ass_color
 from core.voice_engine import probe_audio_duration, write_beats_srt
+from review_engine.action_story_feedback import Feedback, join_feedback, prompt_text
 
 logger = logging.getLogger("BeatLockedEditor")
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -304,6 +308,417 @@ def _find_voice_pause_splits(audio_path: str, total_dur: float, n_splits: int) -
     return durs
 
 
+ACTION_SYNC_TOLERANCE_SEC = 0.30  # final playback clock
+_MIN_STORY_SHOT_SEC = 1.00
+_PREFERRED_STORY_SHOT_SEC = 1.20
+
+
+class ActionStoryTimelineError(ValueError):
+    """A specific narration beat needs different words, timing or approved evidence."""
+
+    def __init__(self, beat: dict[str, Any], index: int, reason: str, *, timing_conflict=False):
+        self.beat_id = beat.get("beat_id") or index
+        self.beat_index = index
+        self.reason = reason
+        self.timing_conflict = timing_conflict
+        self.prompt_text = f"Beat {self.beat_id} — {prompt_text(reason)}"
+        super().__init__(f"Action Story AI · đoạn {self.beat_id} — {reason}")
+
+
+@dataclass(frozen=True)
+class _StoryWindow:
+    # Milliseconds on one continuous, approved take. Thumbnail splits are transparent.
+    start: int
+    end: int
+    ids: tuple[str, ...]
+    rank: int
+
+
+@dataclass(frozen=True)
+class _StoryPace:
+    end: int = -1
+    visible_ms: int = 0
+    short_run: int = 0
+
+    def advance(self, start, length, cuts, short):
+        # A new sentence or TTS file is not a visible cut if the take continues.
+        continuous = self.end == start and start not in cuts
+        visible = length + (self.visible_ms if continuous else 0)
+        streak = self.short_run + int(not continuous) if visible < short else 0
+        return _StoryPace(start + length, visible, streak)
+
+
+def _story_catalog(shot_catalog):
+    from review_engine.timeline_solver import build_valid_media_domains
+
+    raw = [sh for sh in shot_catalog.get("shots", []) if isinstance(sh, dict)]
+    banned = set(shot_catalog.get("unusable_shot_ids") or [])
+    domains = build_valid_media_domains(raw, unusable_shot_ids=banned, edge_trim_sec=0)
+    if len(domains) != 1:
+        return None
+    source, domain = next(iter(domains.items()))
+    source = source or str(shot_catalog.get("source_video") or "")
+    lookup = {str(sh["shot_id"]): sh for sh in raw if sh.get("shot_id") and sh.get("usable", True)
+              and sh["shot_id"] not in banned}
+    cuts = sorted({round(float(sh["start"]) * 1000) for sh in raw if sh.get("boundary_type") != "artificial_split"})
+    return source, domain, lookup, cuts
+
+
+def _story_windows(approved, lookup, domain, blocked, cuts) -> list[_StoryWindow]:
+    ranks = {sid: i for i, sid in enumerate(approved)}
+    spans: list[_StoryWindow] = []
+    for sid in sorted(approved, key=lambda key: float(lookup[key]["start"])):
+        sh = lookup[sid]
+        lo = max(float(sh["start"]), float(sh.get("clean_start", sh["start"])))
+        hi = min(float(sh["end"]), float(sh.get("clean_end", sh["end"])))
+        for a, b in domain.clip_interval(lo, hi, min_len=0.001):
+            start, end = round(a * 1000), round(b * 1000)
+            if spans and (start < spans[-1].end or (
+                start == spans[-1].end and sh.get("boundary_type") == "artificial_split"
+            )):
+                prev = spans.pop()
+                spans.append(_StoryWindow(prev.start, max(prev.end, end), prev.ids + (sid,), min(prev.rank, ranks[sid])))
+            else:
+                spans.append(_StoryWindow(start, end, (sid,), ranks[sid]))
+
+    windows = []
+    for span in spans:
+        for lo, hi in _subtract_blocked(span.start / 1000, span.end / 1000, blocked):
+            a, b = round(1000 * lo), round(1000 * hi)
+            # Also count genuine cuts inside an overlapping, wider catalog entry.
+            edges = [a, *(cut for cut in cuts if a < cut < b), b]
+            for start, end in zip(edges, edges[1:]):
+                windows.append(_StoryWindow(start, end, span.ids, span.rank))
+    return sorted(windows, key=lambda w: w.rank)
+
+
+def story_anchor_issues(beats, catalog, speed, used=(), *, verified=False) -> dict[int, Feedback]:
+    """Check any possible window first, then the actual verified peak before TTS."""
+    context = _story_catalog(catalog)
+    if context is None:
+        return {}  # Leave missing or multi-source catalogs to the timeline validator.
+    _, domain, lookup, cuts = context
+    speed = float(speed)
+    unit = speed * 1000
+    minimum = math.ceil(_MIN_STORY_SHOT_SEC * unit)
+    blocked = list(used or ())
+    issues = {}
+    for index, beat in enumerate(beats, 1):
+        cues = beat.get("action_anchors") or []
+        if not cues:
+            continue
+        approved = list(dict.fromkeys(str(sid) for sid in beat.get("shot_ids") or []))
+        if not approved or any(sid not in lookup for sid in approved):
+            continue
+        windows = _story_windows(approved, lookup, domain, blocked, cuts)
+        reasons = []
+        for cue in cues:
+            sid = str(cue["shot_id"])
+            if sid not in approved:
+                continue
+            sh = lookup[sid]
+            lo = round(1000 * max(float(sh["start"]), float(sh.get("clean_start", sh["start"]))))
+            hi = round(1000 * min(float(sh["end"]), float(sh.get("clean_end", sh["end"]))))
+            # A provisional peak may move during vision review. A merged take can
+            # also split around used footage, leaving its IDs on both fragments.
+            peak = round(1000 * float(cue["source_sec"])) if verified else None
+            longest = max((w.end - w.start for w in windows
+                           if sid in w.ids and w.start < hi and w.end > lo
+                           and (peak is None or w.start <= peak < w.end)), default=0)
+            if longest < minimum:
+                reasons.append(Feedback(
+                    f"{sid} chỉ còn tối đa {longest / unit:.3f}s hình liên tục ở {speed:.2f}×",
+                    f"{sid} has at most {longest / unit:.3f}s of continuous footage at {speed:.2f}×"))
+        if reasons:
+            bid = int(beat.get("beat_id") or index)
+            detail = join_feedback(reasons, ', ')
+            issues[bid] = Feedback(
+                f"Đoạn {bid}, {detail}. Hãy đổi mốc hành động sang cảnh cùng sự kiện "
+                f"có ít nhất {_MIN_STORY_SHOT_SEC:.2f}s hình liên tục và sửa lời cho khớp.",
+                f"Beat {bid}, {detail.prompt_text}. Move the action anchor to a shot of the same event with "
+                f"at least {_MIN_STORY_SHOT_SEC:.2f}s of continuous footage and revise the narration to match.")
+    return issues
+
+
+def _fit_story_windows(windows, anchors, duration, speed, pace, cuts, hook, *, rebalance=False, relaxed=False):
+    """Search edit points, constraining the *action*, not the cut, to the spoken word.
+
+    The units here are integer milliseconds before speed. Each window can be used once.
+    This avoids an extra jump cut in the middle of a continuous move with several cues.
+    """
+    unit = speed * 1000
+    preferred_min = math.ceil(_PREFERRED_STORY_SHOT_SEC * unit)
+    minimum = math.ceil(_MIN_STORY_SHOT_SEC * unit) if relaxed else preferred_min
+    short = math.ceil(2.5 * unit)
+    tolerance = int(ACTION_SYNC_TOLERANCE_SEC * unit)
+    # A few thousand states suffice for a typical 3–5 shot beat. Keep bad AI responses bounded.
+    budget = 5000
+
+    @lru_cache(maxsize=5000)
+    def solve(offset, first, current):
+        nonlocal budget
+        if offset == duration:
+            return () if not any(anchors[first:]) else None
+        budget -= 1
+        if budget < 0:
+            return None
+        remaining = duration - offset
+        available = range(first, len(windows))
+        capacity = sum(windows[i].end - windows[i].start for i in available)
+        preferred_capacity = sum(min(int(8 * unit), windows[i].end - windows[i].start) for i in available)
+        if capacity < remaining or remaining < minimum:
+            return None
+
+        # A following anchor may require some lead-in. Test those exact cut positions
+        # as well as balanced lengths, so the last shot doesn't become a tiny tail.
+        target = round(remaining / max(1, round(remaining / (4.8 * unit))))
+        points = {target, remaining, short, minimum, preferred_min, round(3 * unit), round(5 * unit), round(6 * unit)}
+        for i in available:
+            for source, audio in anchors[i]:
+                if audio is not None:
+                    if audio < offset:
+                        return None
+                    left = audio - offset - (source - windows[i].start)
+                    right = audio - offset + (windows[i].end - source)
+                    points.update((left, left - tolerance, audio - offset, right, right + tolerance))
+
+        options = []
+        for i in available:
+            # Preserve the approved display order inside this action. An optional
+            # angle can be skipped, but never cross an outstanding required cue.
+            if i > first and anchors[i - 1]:
+                break
+            win = windows[i]
+            cues = anchors[i]
+            capacity -= win.end - win.start
+            preferred_capacity -= min(int(8 * unit), win.end - win.start)
+            limit = min(remaining, win.end - win.start)
+            floor = max(minimum, remaining - capacity)
+            if limit < floor:
+                continue
+            # A source action at S should land at word time A, relative to the beat.
+            # For a shot starting at beat time T its ideal in-point is S - (A - T).
+            ideals = [source - audio + offset for source, audio in cues if audio is not None]
+            choices = points | {floor, limit, remaining - minimum, remaining - preferred_min,
+                                remaining - short, remaining - preferred_capacity}
+            if cues:
+                first_moment = min(s for s, _ in cues)
+                last_moment = max(s for s, _ in cues)
+                hold_until = min(win.end, last_moment + 40)
+                choices.add(hold_until - win.start)
+            for length in sorted(choices):
+                if not floor <= length <= limit or 0 < remaining - length < minimum:
+                    continue
+                if any(a is not None and a >= offset + length for _, a in cues):
+                    continue
+                lo, hi = win.start, win.end - length
+                preferred = lo
+                if cues:
+                    # Leave a frame for the action instead of placing the peak 1 ms
+                    # before a cut. Center it if the script has no spoken-word time.
+                    lo = max(lo, hold_until - length)
+                    hi = min(hi, first_moment)
+                    preferred = (first_moment + last_moment - length) // 2
+                if ideals:
+                    lo, hi = max(lo, max(ideals) - tolerance), min(hi, min(ideals) + tolerance)
+                    preferred = round((max(ideals) + min(ideals)) / 2)
+                if lo > hi:
+                    continue
+                start = max(lo, min(hi, preferred))
+                next_pace = current.advance(start, length, cuts, short)
+                if not relaxed and next_pace.short_run > 2:
+                    continue
+                drift = max((abs(start - ideal) for ideal in ideals), default=0)
+                seconds = length / unit
+                # Prefer one clear hook, normal 3–6 s body shots, or an uninterrupted
+                # action up to 8 s. A shorter angle is useful only when necessary.
+                score = (drift / unit * 8 + abs(length - target) / unit
+                         + (4 if length < preferred_min or 0 < remaining - length < preferred_min else 0)
+                         + (3 if next_pace.short_run > 2 else 0)
+                         + (3 if seconds < 2.5 else 0) + (1 if seconds < 3 else 0)
+                         + (6 if seconds > 8 or remaining - length > preferred_capacity else 0)
+                         + (2 if hook and remaining != length else 0) + win.rank * 0.12)
+                options.append((score, i, start, length, next_pace))
+        best = None
+        for _, i, start, length, next_pace in sorted(options):
+            tail = solve(offset + length, i + 1, next_pace)
+            if tail is not None:
+                result = ((i, start, length, next_pace),) + tail
+                # On retry, leave room for short shots required by the next beat.
+                if not rebalance or not result[-1][-1].short_run:
+                    return result
+                if best is None or result[-1][-1].short_run < best[-1][-1].short_run:
+                    best = result
+        return best
+
+    return solve(0, 0, pace)
+
+
+def plan_action_story_timeline(
+    beats: list[dict[str, Any]],
+    shot_catalog: dict[str, Any],
+    *,
+    final_speed: float,
+    used_intervals: list[tuple[float, float]] | None = None,
+) -> list[dict[str, Any]]:
+    """Lock one Part to measured TTS, preserving narration order and approved evidence.
+
+    This mode has one source. All source and TTS times are before final speed.
+    Used source ranges include previous Parts and the opening of this Part.
+    """
+    from review_engine.contracts import infer_source_id, make_source_hash
+
+    speed = float(final_speed)
+    if not 0.5 <= speed <= 2.0:
+        raise ValueError(Feedback("Tốc độ Action Story AI phải nằm trong khoảng 0,50× đến 2,00×.",
+                                  "Action Story AI requires a playback speed between 0.50× and 2.00×."))
+    if not beats:
+        raise ValueError(Feedback("Action Story AI chưa có lời kể để ghép hình.",
+                                  "There is no narration to match with footage."))
+    context = _story_catalog(shot_catalog)
+    if context is None:
+        raise ActionStoryTimelineError(beats[0], 1, Feedback(
+            "Cần danh sách cảnh của đúng một video nguồn.", "The shot catalog must cover exactly one source video."))
+    source, domain, lookup, cuts = context
+    blocked = list(used_intervals or [])
+    planned = []
+    cursor = 0
+    pace = previous_pace = _StoryPace()
+    rebalance_index = 0
+    while len(planned) < len(beats):
+        index = len(planned) + 1
+        beat = beats[index - 1]
+
+        def fail(reason, english):
+            raise ActionStoryTimelineError(beat, index, Feedback(reason, english))
+
+        try:
+            duration = round(1000 * float(beat["audio_duration_sec"]))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            fail("Không đọc được thời lượng giọng kể.", "Could not read the narration duration.")
+        if duration <= 0:
+            fail("Đoạn giọng kể trống.", "The narration is empty.")
+        hook = beat.get("role") == "hook"
+        if hook and (index != 1 or not 3000 * speed <= duration <= 5000 * speed):
+            fail(f"Đoạn mở phải ở đầu và dài 3–5 giây sau speed, hiện dài {duration / 1000 / speed:.2f} giây.",
+                 f"The hook must come first and last 3–5s at final speed. It now lasts {duration / 1000 / speed:.2f}s.")
+        approved = list(dict.fromkeys(str(sid) for sid in beat.get("shot_ids") or []))
+        missing = [sid for sid in approved if sid not in lookup]
+        if not approved or missing:
+            fail(f"Thiếu cảnh được duyệt hoặc cảnh không dùng được {', '.join(missing)}.",
+                 f"Missing or unusable approved shots include {', '.join(missing)}." if missing else "No approved shots.")
+        windows = _story_windows(approved, lookup, domain, blocked, cuts)
+        anchors = [[] for _ in windows]
+        cue_hints = []
+        for cue in beat.get("action_anchors") or []:
+            try:
+                sid = str(cue["shot_id"])
+                source_ms = round(1000 * float(cue["source_sec"]))
+                word_ms = None if cue.get("audio_sec") is None else round(1000 * float(cue["audio_sec"]))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                fail("Thiếu mã cảnh hoặc mốc hành động không hợp lệ.", "Missing shot ID or invalid action anchor.")
+            if word_ms is not None and not 0 <= word_ms < duration:
+                fail(f"Mốc từ ‘{cue.get('keyword', '')}’ nằm ngoài đoạn giọng kể.",
+                     f"The timestamp of ‘{cue.get('keyword', '')}’ falls outside the narration.")
+            sh = lookup.get(sid, {})
+            if sid not in approved or not float(sh["start"]) <= source_ms / 1000 < float(sh["end"]):
+                fail(f"Mốc hành động {source_ms / 1000:.3f}s nằm ngoài cảnh được duyệt {sid}.",
+                     f"The action at {source_ms / 1000:.3f}s falls outside approved shot {sid}.")
+            pos = next((i for i, w in enumerate(windows) if sid in w.ids and w.start <= source_ms < w.end), None)
+            if pos is None:
+                fail(f"Hành động {sid} tại {source_ms / 1000:.3f}s đã dùng hoặc nằm trong vùng cấm.",
+                     f"The action in {sid} at {source_ms / 1000:.3f}s is in a used or excluded interval.")
+            anchors[pos].append((source_ms, word_ms))
+            if word_ms is not None:
+                cue_hints.append(Feedback(
+                    f"Từ ‘{cue.get('keyword', '')}’ ở giây {word_ms / 1000 / speed:.2f} của đoạn. "
+                    f"Cảnh {sid} còn {(source_ms - windows[pos].start) / 1000 / speed:.2f}s trước và "
+                    f"{(windows[pos].end - source_ms) / 1000 / speed:.2f}s sau hành động.",
+                    f"‘{cue.get('keyword', '')}’ starts {word_ms / 1000 / speed:.2f}s into the beat. "
+                    f"Shot {sid} has {(source_ms - windows[pos].start) / 1000 / speed:.2f}s before the action "
+                    f"and {(windows[pos].end - source_ms) / 1000 / speed:.2f}s after it."))
+
+        solution = _fit_story_windows(windows, anchors, duration, speed, pace, cuts, hook,
+                                      rebalance=index == rebalance_index)
+        relaxed_pacing = not solution
+        if relaxed_pacing:
+            # A legal first choice can end with two short cuts and block the next
+            # sentence. Test that diagnosis, then rewind one beat at most once.
+            # Both beats are replanned with their actual pace and reserved footage.
+            if (pace.short_run and index - 1 > rebalance_index
+                    and _fit_story_windows(windows, anchors, duration, speed, _StoryPace(), cuts, hook)):
+                rebalance_index = index - 1
+                previous = planned.pop()
+                del blocked[-len(previous["planned_shots"]):]
+                cursor = round(previous["timeline_start"] * 1000)
+                pace = previous_pace
+                continue
+            # Pacing is an editorial preference. Keep the verified action, speech
+            # and exclusions intact even when the only valid cut is a fast sequence.
+            solution = _fit_story_windows(windows, anchors, duration, speed, pace, cuts, hook,
+                                          relaxed=True, rebalance=index == rebalance_index)
+        if not solution:
+            hints = join_feedback(cue_hints)
+            minimum = math.ceil(_MIN_STORY_SHOT_SEC * (speed * 1000))
+            available = sum(w.end - w.start for w in windows if w.end - w.start >= minimum)
+            if available < duration:
+                fail(f"Không đủ hình sạch. Có {available / 1000 / speed:.2f}s cho {duration / 1000 / speed:.2f}s "
+                     f"lời sau tốc độ. {hints} Hãy thêm góc cùng sự kiện hoặc rút gọn lời kể.",
+                     f"Only {available / 1000 / speed:.2f}s of usable footage for {duration / 1000 / speed:.2f}s "
+                     f"of narration at final speed. {hints.prompt_text} Add another angle or shorten the line.")
+            raise ActionStoryTimelineError(beat, index, Feedback(
+                f"Chưa tìm được điểm cắt khớp {duration / 1000 / speed:.2f}s lời sau tốc độ với mốc hành động. "
+                f"{hints} Hãy chọn thêm góc cùng sự kiện hoặc sửa lời kể.",
+                f"No cut matched the action timing for {duration / 1000 / speed:.2f}s at final speed. "
+                f"{hints.prompt_text} Add another angle of the same event or revise the line."),
+                timing_conflict=bool(cue_hints))
+        shots = []
+        shot_cursor = cursor
+        previous_pace = pace
+        for i, start, length, pace in solution:
+            win = windows[i]
+            lo, hi = start / 1000, (start + length) / 1000
+            covered = [sid for sid in win.ids if float(lookup[sid]["start"]) < hi and float(lookup[sid]["end"]) > lo]
+            shots.append({
+                "shot_id": covered[0], "covered_shot_ids": covered,
+                "source_id": infer_source_id(covered[0]), "source_hash": make_source_hash(source),
+                "source_video": source, "src_start": lo, "src_end": hi,
+                "out_duration": length / 1000, "final_duration_sec": round(length / 1000 / speed, 6),
+                "final_start_sec": round(shot_cursor / 1000 / speed, 6),
+                "continues_previous": pace.visible_ms > length,
+                "speed": 1.0, "mirror": False, "zoom": 1.0, "match_level": "exact",
+            })
+            blocked.append((lo, hi))
+            shot_cursor += length
+        planned.append({**beat, "beat_index": index, "planned_shots": shots, "original_insert": {},
+                        "timeline_start": cursor / 1000, "timeline_end": (cursor + duration) / 1000,
+                        "final_speed": speed, "relaxed_pacing": relaxed_pacing})
+        cursor += duration
+    return planned
+
+
+def _story_concat_entry(path: Path, duration: float | None = None) -> str:
+    escaped = path.resolve().as_posix().replace("'", "'\\''")
+    entry = f"file '{escaped}'"
+    return entry if duration is None else f"{entry}\nduration {duration:.6f}"
+
+
+def _check_story_coverage(beat, video_path, fps):
+    """The only encodes so far are video-only. Never shorten a WAV to fit a bad render."""
+    expected = float(beat["audio_duration_sec"])
+    voice = probe_audio_duration(beat["audio_path"])
+    visual = probe_audio_duration(video_path)
+    if not math.isfinite(voice) or voice <= 0 or abs(voice - expected) > 0.002:
+        raise ActionStoryTimelineError(beat, beat["beat_index"], Feedback(
+            f"Tệp giọng dài {voice:.3f}s, khác kế hoạch {expected:.3f}s. Cần căn lại.",
+            f"The narration lasts {voice:.3f}s against the planned {expected:.3f}s. Realign the beat."))
+    if not math.isfinite(visual) or visual <= 0 or abs(visual - voice) > 2 / max(1, fps) + 0.002:
+        raise ActionStoryTimelineError(beat, beat["beat_index"], Feedback(
+            f"Hình dựng dài {visual:.3f}s không khớp giọng {voice:.3f}s.",
+            f"Rendered footage lasts {visual:.3f}s and does not match {voice:.3f}s of narration."))
+    return voice
+
+
 class BeatLockedEditor:
     """Plans shot-level timelines locked 1:1 to Atomic Shots & Beat voice pauses, renders with GPU."""
 
@@ -517,7 +932,7 @@ class BeatLockedEditor:
                 continue
 
             pref_ids = [str(sid) for sid in (beat.get("shot_ids") or []) if str(sid) in shot_map]
-            if self.variant_index > 1 and len(pref_ids) > 1:
+            if self.variant_index > 1 and len(pref_ids) > 1 and not beat.get('review_evidence'):
                 fresh_pref = [sid for sid in pref_ids if sid not in avoid_set]
                 pref_ids = fresh_pref + [sid for sid in pref_ids if sid not in fresh_pref]
 
@@ -669,7 +1084,7 @@ class BeatLockedEditor:
             ]
 
             preserve_hook_order = False
-            if is_flash_forward_hook and len(pref_ids) >= 2:
+            if is_flash_forward_hook and len(pref_ids) >= 2 and not (beat.get('review_evidence') and beat.get('action_anchor')):
                 # Only split Hook into 2 separate slots when the 2 requested shots are genuinely separate scenes (> 3s apart);
                 # otherwise play ONE smooth unbroken climax hook centered on pref_ids[0]!
                 s_a = shot_map[pref_ids[0]]
@@ -684,6 +1099,10 @@ class BeatLockedEditor:
                     preserve_hook_order = True
             # Prefer 1 smooth unbroken clip per Beat on single-link Review AI (avoid chopping 1 scene into 2 jumpy slices)
             prefer_max_segs = 1 if (not is_multi_src and not preserve_hook_order and need_dur <= 18.0) else 2
+            anchored_review = bool(beat.get('review_evidence') and (beat.get('action_anchor') or {}).get('timing'))
+            if anchored_review:
+                # A verified action can lie beside a cut. Permit clean inserts around it.
+                prefer_max_segs = min(6, len(pref_ids) + 1)
             solve_res = solve_beat_clips(
                 assigned_shot_ids=pref_ids,
                 same_group_shots=same_grp_p02,
@@ -702,6 +1121,8 @@ class BeatLockedEditor:
                 reserved_intervals_by_src=reserved_iv_by_src,
                 domain_by_src=domains,
                 max_forward_ceiling_sec=eff_ceil,
+                action_anchor=beat.get('action_anchor') if anchored_review else None,
+                prefer_assigned=bool(beat.get('review_evidence')) and beat_role != 'hook',
             )
 
             if not solve_res.feasible:
@@ -714,12 +1135,16 @@ class BeatLockedEditor:
                     policy=SolvePolicy(
                         min_video_speed=0.75,
                         max_video_speed=1.22,
-                        max_segments_per_beat=2,
+                        max_segments_per_beat=prefer_max_segs if anchored_review else 2,
                         min_segment_sec=min_seg_sec,
                     ),
                     min_src_start_sec=min_floor_sec,
-                    reserved_shot_ids=set(),
+                    reserved_shot_ids=reserved_later if anchored_review else set(),
+                    reserved_intervals_by_src=reserved_iv_by_src if anchored_review else None,
+                    max_forward_ceiling_sec=eff_ceil if anchored_review else None,
                     domain_by_src=domains,
+                    action_anchor=beat.get('action_anchor') if anchored_review else None,
+                    prefer_assigned=bool(beat.get('review_evidence')) and beat_role != 'hook',
                 )
 
             if solve_res.feasible and solve_res.segments:
@@ -1205,6 +1630,17 @@ class BeatLockedEditor:
         vertical_dims = [(w, h) for w, h in dims if h > w]
         horizontal_dims = [(w, h) for w, h in dims if w >= h]
 
+        from review_engine.review_features import analysis_enabled
+        if analysis_enabled('review'):
+            candidates = vertical_dims if len(vertical_dims) > len(horizontal_dims) else horizontal_dims
+            target_w, target_h = max(candidates, key=lambda d: d[0] * d[1])
+            # Apply both limits to the same scale so small landscape/portrait videos retain their shape.
+            scale = min(1920.0 / max(target_w, target_h), max(1., 320.0 / min(target_w, target_h)))
+            self.width = max(2, round(target_w * scale / 2) * 2)
+            self.height = max(2, round(target_h * scale / 2) * 2)
+            logger.info('Khung dựng theo tỷ lệ nguồn %dx%d → %dx%d', target_w, target_h, self.width, self.height)
+            return
+
         if len(vertical_dims) > len(horizontal_dims):
             # Vertical Shorts / 9:16 source(s): preserve vertical native canvas (e.g., 1080x1920)
             target_w, target_h = max(vertical_dims, key=lambda d: d[0] * d[1])
@@ -1433,6 +1869,24 @@ class BeatLockedEditor:
         cmd += self._encoder_args() + ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(out_mp4)]
         _run_ffmpeg(cmd, label="render_original_insert")
 
+    @staticmethod
+    def _protect_review_actions(beats, catalog):
+        """A quote may not reserve footage needed to illustrate a spoken keyword."""
+        sources = {s['shot_id']: str(s.get('source_video') or '') for s in catalog['shots']}
+        points = [(sources.get(a['shot_id']), float(a['source_sec'])) for beat in beats
+                  if (a := beat.get('action_anchor'))]
+        result = []
+        for beat in beats:
+            quote = dict(beat.get('original_insert') or {})
+            if quote.get('enabled') and any(
+                src == str(quote.get('source_video') or '') and quote['start'] <= t < quote['end']
+                for src, t in points
+            ):
+                logger.info('Review AI bỏ đoạn chèn #%s để giữ cảnh khớp từ khóa.', beat['beat_id'])
+                quote['enabled'] = False
+            result.append(dict(beat, original_insert=quote))
+        return result
+
     def render(
         self,
         source_video: str,
@@ -1455,6 +1909,12 @@ class BeatLockedEditor:
         original_audio_volume_pct: float = 15.0,
         frame_transform: dict[str, Any] | None = None,
         skip_master_mp4: bool = False,
+        action_story_plan: list[dict[str, Any]] | None = None,
+        review_llm: Any = None,
+        review_audio: dict[str, Any] | None = None,
+        review_analysis: dict[str, Any] | None = None,
+        review_sources: list[dict[str, Any]] | None = None,
+        action_audio: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Full Beat-Locked 1:1 edit & master export (supports Cold Open Hook, Ambient Bed & CapCut segments)."""
         job_path = Path(job_dir)
@@ -1464,10 +1924,44 @@ class BeatLockedEditor:
         # Auto-match native orientation/resolution of source video(s) — never crop vertical Shorts!
         self._resolve_native_canvas(source_video, shot_catalog=shot_catalog)
 
-        if shot_catalog and shot_catalog.get("shots"):
+        action_story = action_story_plan is not None
+        # ReviewPipeline opts in explicitly. Never bake unfiltered source speech into
+        # narration clips. Standalone hooks and quotes keep their own audio and clock.
+        soundtrack = action_audio is not None if action_story else review_audio is not None
+        original_pct = 0.
+        if soundtrack:
+            if action_story:
+                original_pct = action_audio['original_pct']
+            elif keep_original_audio:
+                original_pct = max(0., min(100., float(original_audio_volume_pct)))
+            elif ambient_bed:
+                original_pct = min(100., 100. * 10 ** (ambient_volume_db / 20.))
+            keep_original_audio = ambient_bed = False
+        review_checked = not action_story and any(b.get('review_evidence') for b in beats)
+        review_checks = []
+        if review_checked:
+            from review_engine.review_evidence import ReviewMismatch, bind_review_audio, audit_review_plan
+            if not shot_catalog or not shot_catalog.get('shots'):
+                raise ValueError('Thiếu danh mục cảnh đã duyệt khi dựng Review AI.')
+            bind_review_audio(beats, job_path)
+        if action_story:
+            if not action_story_plan or len(action_story_plan) != len(beats):
+                raise ValueError(Feedback("Action Story AI thiếu đoạn lời hoặc hình đã duyệt.",
+                                          "Approved narration or footage is missing."))
+            cold_open_hook, ambient_bed, keep_original_audio = None, False, False
+            planned = []
+            for index, beat in enumerate(action_story_plan, 1):
+                shots = beat.get("planned_shots") or []
+                if not shots or float(beat["final_speed"]) != float(final_speed):
+                    raise ActionStoryTimelineError(beat, index, Feedback(
+                        "Thiếu hình hoặc tốc độ đã đổi. Cần ghép lại.",
+                        "Footage is missing or the speed changed. Rebuild the timeline."))
+                planned.append({**beat, "beat_index": index, "original_insert": {}, "planned_shots": [
+                    {**sh, "mirror": False, "speed": 1.0, "zoom": 1.0} for sh in shots
+                ]})
+        elif shot_catalog and shot_catalog.get("shots"):
             logger.info("🎬 Đang ghép Atomic Shots khớp 1:1 (Bản #%d | Zero-Flash Cut)...", self.variant_index)
-            planned = self.plan_timeline_from_catalog(
-                beats=beats,
+            catalog_options = dict(
                 shot_catalog=shot_catalog,
                 unusable_shot_ids=unusable_shot_ids,
                 avoid_shot_ids=avoid_shot_ids,
@@ -1475,6 +1969,9 @@ class BeatLockedEditor:
                 proxy_video=proxy_video or source_video,
                 final_speed=final_speed,
             )
+            if review_checked:
+                beats = self._protect_review_actions(beats, shot_catalog)
+            planned = self.plan_timeline_from_catalog(beats=beats, **catalog_options)
         else:
             logger.info("🎬 Đang lập lịch cắt ghép khớp 1:1 theo từng Beat giọng đọc...")
             planned = self.plan_timeline(
@@ -1483,6 +1980,20 @@ class BeatLockedEditor:
                 proxy_or_src=proxy_video or source_video,
                 unusable_ranges=unusable_ranges,
             )
+        if review_checked:
+            speed = max(.5, min(2., float(final_speed or 1.)))
+            try:
+                review_checks = audit_review_plan(planned, beats, shot_catalog, speed)
+            except ReviewMismatch:
+                if not any(b['original_insert'].get('enabled') for b in beats):
+                    raise
+                # Even an unanchored line can lose its only usable footage to a quote.
+                # Replan locally once and enforce the same checks before encoding anything.
+                logger.info('Review AI thử ghép lại không chèn thoại gốc để giữ đủ hình cho lời kể.')
+                beats = [dict(b, original_insert={}) for b in beats]
+                planned = self.plan_timeline_from_catalog(beats=beats, **catalog_options)
+                review_checks = audit_review_plan(planned, beats, shot_catalog, speed)
+            atomic_write_json(job_path / 'review_coverage.json', review_checks)
         atomic_write_json(job_path / "beat_edit_plan.json", planned)
 
         from review_engine.timeline_solver import build_valid_media_domains
@@ -1545,7 +2056,8 @@ class BeatLockedEditor:
             else:
                 lst = seg_dir / f"beat_{b_idx:03d}.txt"
                 lst.write_text(
-                    "\n".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)*2)}'" for p in shot_files),
+                    "\n".join(_story_concat_entry(p, shot["out_duration"]) for p, shot in zip(shot_files, shots))
+                    if action_story else "\n".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)*2)}'" for p in shot_files),
                     encoding="utf-8",
                 )
                 _run_ffmpeg(
@@ -1556,7 +2068,12 @@ class BeatLockedEditor:
             # Mux Beat visual with Beat's exact voice audio (+ optional original audio bed)
             beat_mux = seg_dir / f"beat_{b_idx:03d}_mux.mp4"
             orig_vol_linear = round(max(0.0, min(1.0, float(original_audio_volume_pct or 0.0) / 100.0)), 3)
-            if keep_original_audio and orig_vol_linear > 0.005:
+            if action_story:
+                # Concatenate the uncut WAVs once below. AAC priming at each cut would
+                # otherwise add tiny gaps and progressively move speech off the action.
+                mux_dur = _check_story_coverage(beat, beat_vid, self.fps)
+                beat_mux = beat_vid
+            elif keep_original_audio and orig_vol_linear > 0.005:
                 try:
                     _run_ffmpeg(
                         [
@@ -1619,7 +2136,10 @@ class BeatLockedEditor:
                     ],
                     label=f"mux_beat_{b_idx}",
                 )
-            mux_dur = probe_audio_duration(beat_mux) or float(beat["audio_duration_sec"])
+            if not action_story:
+                mux_dur = probe_audio_duration(beat_mux) or float(beat["audio_duration_sec"])
+                if review_checked and mux_dur < float(beat['audio_duration_sec']) - .12:
+                    raise RuntimeError(f'Đoạn Review AI {b_idx} đã mất một phần giọng đọc trong bản ghép.')
             beat["timeline_start"] = round(running_master_cursor, 3)
             beat["timeline_end"] = round(running_master_cursor + mux_dur, 3)
             running_master_cursor += mux_dur
@@ -1671,20 +2191,34 @@ class BeatLockedEditor:
 
         # Concatenate all muxed beats into master timeline
         master_list = seg_dir / "master_concat.txt"
-        master_list.write_text(
-            "\n".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)*2)}'" for p in concat_entries),
-            encoding="utf-8",
-        )
+        voice_args = []
+        if action_story:
+            master_list.write_text("\n".join(
+                _story_concat_entry(path, beat["audio_duration_sec"]) for path, beat in zip(concat_entries, planned)
+            ), encoding="utf-8")
+            voices = seg_dir / "story_voices.txt"
+            voices.write_text("\n".join(_story_concat_entry(Path(beat["audio_path"])) for beat in planned), encoding="utf-8")
+            voice_args = ["-f", "concat", "-safe", "0", "-i", str(voices), "-map", "0:v:0", "-map", "1:a:0"]
+        else:
+            master_list.write_text(
+                "\n".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)*2)}'" for p in concat_entries),
+                encoding="utf-8",
+            )
         raw_master = job_path / "master_raw.mp4"
         _run_ffmpeg(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(master_list),
+                *voice_args,
                 "-c:v", "copy",
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
                 str(raw_master),
             ],
             label="concat_master",
         )
+
+        if review_checked:
+            from review_engine.review_evidence import check_review_master
+            semantic_qa = check_review_master(review_llm, raw_master, planned, review_checks, job_path)
 
         # Keep internal SRT in temp job_dir ONLY (do NOT clutter output/<video_folder>/ with .srt!)
         sub_cfg = self.form.get("subtitles") or {}
@@ -1694,13 +2228,13 @@ class BeatLockedEditor:
 
         eff_speed = max(0.5, min(2.0, float(final_speed or 1.0)))
         eff_vol_pct = max(10.0, min(1000.0, float(final_volume_pct if final_volume_pct is not None else 100.0)))
-        has_speed = abs(eff_speed - 1.0) > 0.005
+        has_speed = eff_speed != 1.0 if action_story else abs(eff_speed - 1.0) > 0.005
         has_vol = abs(eff_vol_pct - 100.0) > 0.5
 
         # Assign per-clip random playback_speed (±8% around config final_speed, e.g. 1.20x -> 1.10x..1.30x)
         # so every cut/beat in CapCut PC has natural organic speed variation (matching Thu Gọn Gốc & Phóng Sự 50/50!)
         for _seg in segment_manifest:
-            _seg["playback_speed"] = round(max(0.85, min(1.55, eff_speed * random.uniform(0.92, 1.08))), 2)
+            _seg["playback_speed"] = eff_speed if action_story or review_checked or soundtrack else round(max(0.85, min(1.55, eff_speed * random.uniform(0.92, 1.08))), 2)
 
         if has_speed:
             # Scale SRT beat timelines by 1/eff_speed so subtitles stay 100% locked to the final sped-up video!
@@ -1743,7 +2277,17 @@ class BeatLockedEditor:
 
         audio_cfg = self.form.get("audio") or {}
         target_lufs = float(audio_cfg.get("target_lufs", -14.0))
-        bgm_enabled = bool(audio_cfg.get("bgm_enabled", True))
+        if soundtrack:
+            from core.review_soundtrack import mix_review, narration_volume, settings
+            mix_options = action_audio if action_story else settings(review_audio)
+            if not skip_master_mp4:
+                effective = narration_volume(eff_vol_pct, target_lufs, mix_options, original_pct)
+                if effective < eff_vol_pct:
+                    logger.info("🎧 [%s] Giới hạn âm lượng sau chuẩn hóa từ %.0f%% xuống %.1f%% để giữ rõ giọng.",
+                                "Action Story AI" if action_story else "Review AI", eff_vol_pct, effective)
+                    eff_vol_pct = effective
+                    has_vol = abs(eff_vol_pct - 100.) > .5
+        bgm_enabled = not soundtrack and bool(audio_cfg.get("bgm_enabled", True))
         bgm_vol_db = float(audio_cfg.get("bgm_volume_db", -22.0))
 
         total_dur = probe_audio_duration(raw_master)
@@ -1821,7 +2365,7 @@ class BeatLockedEditor:
         # When `skip_master_mp4` (CapCut PC mode), apply each segment's OWN random `playback_speed` so
         # GPU Whisper word-aligned captions stay 100% synced with CapCut PC's per-clip random speeds!
         master_audio_m4a = job_path / "master_audio_post.m4a"
-        if skip_master_mp4 and len(concat_entries) == len(segment_manifest) and segment_manifest:
+        if skip_master_mp4 and not action_story and len(concat_entries) == len(segment_manifest) and segment_manifest:
             per_seg_wavs: list[Path] = []
             for _si, (_ce, _sm) in enumerate(zip(concat_entries, segment_manifest), start=1):
                 _sp = float(_sm.get("playback_speed") or eff_speed)
@@ -1864,6 +2408,35 @@ class BeatLockedEditor:
             cmd_audio += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(master_audio_m4a)]
             _run_ffmpeg(cmd_audio, label="final_master_audio")
 
+        # Mix only after playback speed and volume are final. ASR retains the clean
+        # voice file, so drums, engines and ambience cannot become caption words.
+        playback_audio, review_bed, mix_report = master_audio_m4a, '', {}
+        if soundtrack:
+            from review_engine.story_comprehension_engine import parse_srt_cues
+            captions = {}
+            if original_pct > 0:
+                for media in review_sources or []:
+                    if media.get('srt_path'):
+                        captions[str(media['source_video'])] = [
+                            (cue['start'], cue['end']) for cue in parse_srt_cues(media['srt_path'])
+                        ]
+            playback_audio, review_bed, mix_report = mix_review(
+                folder=job_path, voice=master_audio_m4a, beats=planned, catalog=shot_catalog or {},
+                source=source_video, analysis=review_analysis or {}, captions=captions,
+                speed=eff_speed if has_speed else 1., options=mix_options,
+                original_pct=original_pct, draft_only=skip_master_mp4, run_ffmpeg=_run_ffmpeg,
+                action_story=action_story,
+            )
+
+        if action_story:
+            audio_duration = probe_audio_duration(master_audio_m4a)
+            expected_duration = running_master_cursor / eff_speed
+            if not math.isfinite(audio_duration) or abs(audio_duration - expected_duration) > 0.10:
+                raise RuntimeError(
+                    f"Action Story AI · Giọng sau speed dài {audio_duration:.3f}s, dự kiến {expected_duration:.3f}s. "
+                    "Cần kiểm tra tệp giọng và mốc ghép."
+                )
+
         out_w = int(ft["canvas_w"]) if has_custom_frame else int(self.width)
         out_h = int(ft["canvas_h"]) if has_custom_frame else int(self.height)
 
@@ -1883,7 +2456,7 @@ class BeatLockedEditor:
             measure_target = master_audio_m4a
         else:
             # Stage B: Clean GPU video master + stream-copy the pre-mastered 100%-synced audio
-            cmd_final = ["ffmpeg", "-y", "-i", str(raw_master), "-i", str(master_audio_m4a)]
+            cmd_final = ["ffmpeg", "-y", "-i", str(raw_master), "-i", str(playback_audio)]
             if v_graph_parts:
                 cmd_final += ["-filter_complex", ";".join(v_graph_parts), "-map", v_map, "-map", "1:a:0"]
             else:
@@ -1897,15 +2470,28 @@ class BeatLockedEditor:
             logger.info("🚀 Đang xuất video thành phẩm (%s)...", out_mp4_path.name)
             _run_ffmpeg(cmd_final, label="final_master")
 
-            qa_report = self._run_post_render_qa(out_mp4_path, planned)
+            qa_report = self._run_post_render_qa(out_mp4_path, planned, action_story=action_story)
             measure_target = out_mp4_path
+
+        if soundtrack:
+            qa_report['review_audio'] = mix_report
+        if review_checked:
+            qa_report['review_coverage'] = review_checks
+            qa_report['review_semantic_qa'] = semantic_qa
+            if 'semantic_match_pct' in qa_report:
+                qa_report['catalog_match_pct'] = qa_report.pop('semantic_match_pct')
+            qa_report['timing_estimates'] = [r['beat_id'] for r in review_checks if r.get('timing') == 'estimate']
+            if not qa_report.get('passed'):
+                raise RuntimeError('Bản dựng Review AI không đạt kiểm tra luồng hình, tiếng hoặc cảnh lặp.')
 
         # Save sidecar SRT + full QA JSON report right next to output MP4 for instant objective review!
         import shutil as _shutil
         out_srt_sidecar = out_mp4_path.with_suffix(".srt")
-        if srt_path.is_file():
+        published_srt = ""
+        if sub_cfg.get("enabled", True) and srt_path.is_file():
+            published_srt = str(srt_path)
             try:
-                _shutil.copy2(srt_path, out_srt_sidecar)
+                published_srt = str(_shutil.copy2(srt_path, out_srt_sidecar))
             except Exception as exc:
                 logger.warning("⚠️ Không copy được file SRT sidecar: %s", exc)
 
@@ -1938,7 +2524,7 @@ class BeatLockedEditor:
             from review_engine.contracts import infer_source_id, make_source_hash
             from review_engine.narrative_policy import check_chronological_causality, check_repeated_beats, get_narrative_policy
 
-            qa_pol = get_narrative_policy(str(shot_catalog.get("detected_mode") or "chronological"))
+            qa_pol = get_narrative_policy("non_linear" if action_story else str(shot_catalog.get("detected_mode") or "chronological"))
             policy_checks_obj: dict[str, Any] = {}
             try:
                 policy_checks_obj = {
@@ -1951,7 +2537,7 @@ class BeatLockedEditor:
             qa_bundle = {
                 "app_version": app_ver,
                 "output_mp4": str(out_mp4_path),
-                "output_srt": str(out_srt_sidecar) if out_srt_sidecar.is_file() else str(srt_path),
+                "output_srt": published_srt,
                 "qa": qa_report,
                 "audio_stats": audio_stats,
                 "policy_checks": policy_checks_obj,
@@ -1997,8 +2583,9 @@ class BeatLockedEditor:
 
         return {
             "output_mp4": "" if skip_master_mp4 else str(out_mp4_path),
+            **({'review_bed_path': review_bed, 'review_audio': mix_report} if soundtrack else {}),
             "whisper_audio_path": str(master_audio_m4a) if master_audio_m4a.is_file() else str(out_mp4_path),
-            "srt_path": str(out_srt_sidecar) if out_srt_sidecar.is_file() else str(srt_path),
+            "srt_path": published_srt,
             "qa_json_path": str(out_qa_json) if out_qa_json.is_file() else "",
             "duration_sec": qa_report["duration_sec"],
             "beat_count": len(planned),
@@ -2010,10 +2597,11 @@ class BeatLockedEditor:
             "frame_transform": ft,
             "qa_report": qa_report,
             "segment_manifest": segment_manifest,
+            **({"planned_beats": planned} if review_checked else {}),
         }
 
     @staticmethod
-    def _run_post_render_qa(out_mp4: Path, planned: list[dict[str, Any]]) -> dict[str, Any]:
+    def _run_post_render_qa(out_mp4: Path, planned: list[dict[str, Any]], *, action_story: bool = False) -> dict[str, Any]:
         """Automated Post-Render QA verification (A/V sync, stream health, semantic shot match, zero-dup)."""
         import json as _json
 
@@ -2065,7 +2653,7 @@ class BeatLockedEditor:
                     matched_shots += 1
                 else:
                     beat_has_fallback = True
-                if idx >= 2:
+                if action_story or idx >= 2:
                     non_hook_intervals.append((str(s.get("source_video") or ""), float(s.get("src_start", 0.0)), float(s.get("src_end", 0.0))))
             if beat_has_fallback:
                 fallback_beats.append(int(b.get("beat_id") or idx))
@@ -2095,8 +2683,10 @@ class BeatLockedEditor:
         status_icon = "✅" if qa["passed"] else "⚠️"
         fb_note = f" | Cần duyệt nhanh Beat: {fallback_beats[:6]}" if fallback_beats else ""
         logger.info(
-            "%s [QA Kiểm Chứng] Khớp nội dung: %.0f%% (%d/%d cảnh) | Lệch hình–tiếng: %.2fs | Trùng cảnh: %d | File: %.1fs (%.1fMB)%s",
+            "%s [QA Kiểm Chứng] %s %.0f%% (%d/%d cảnh) | Lệch hình–tiếng: %.2fs | Trùng cảnh: %d | File: %.1fs (%.1fMB)%s",
             status_icon,
+            "Cảnh thuộc danh sách đã duyệt" if action_story else (
+                "Khớp mã cảnh hoặc nhóm cảnh" if any(b.get('review_evidence') for b in planned) else "Khớp nội dung:"),
             match_pct,
             matched_shots,
             total_shots,

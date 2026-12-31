@@ -14,9 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import core  # ensures sys.path
+from core import cancel_manager
+from review_engine.review_features import analysis_enabled, review_scope
 from core.config_manager import DATA_DIR, OUTPUT_DIR, TEMP_DIR, atomic_write_json, load_config
 from core.downloader_processor import DownloaderProcessor
 from core.local_source_processor import LocalSourceProcessor
+from core.source_language import allow_subtitles, language_code, source_language
 from core.voice_engine import VoiceEngine, list_capcut_voices, probe_audio_duration, rank_capcut_voices_for_ai
 from review_engine.beat_locked_editor import BeatLockedEditor
 from review_engine.capcut_draft_exporter import (
@@ -30,7 +33,7 @@ from review_engine.shot_indexer import ShotIndexer
 from review_engine.story_comprehension_engine import StoryComprehensionEngine, parse_srt_cues
 from review_engine.title_hook_ai import (
     allocate_output_mp4_path,
-    generate_clickbait_title,
+    generate_viral_post_pack,
     resolve_title_language,
     save_publish_copy_pack,
 )
@@ -139,8 +142,99 @@ def _make_fast_proxy_360p(src_video: str, out_proxy: str) -> bool:
         return res.returncode == 0 and os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000
 
 
+def _make_review_proxy(src_video: str, out_proxy: str) -> bool:
+    """Commit only completed encodes so a stopped job cannot leave a truncated proxy."""
+    import subprocess
+    from tempfile import TemporaryDirectory
+    from core import hardware_manager
+
+    cancel_manager.check_cancelled()
+    output = Path(out_proxy)
+    hw = hardware_manager.get_hardware_profile() or {}
+    encoder = str(hw.get('encoder') or hw.get('video_encoder') or '').strip()
+    presets = {
+        'h264_nvenc': ['-preset', 'p1', '-rc', 'vbr', '-cq', '30'],
+        'h264_qsv': ['-preset', 'veryfast', '-global_quality', '28'],
+        'h264_amf': ['-quality', 'speed', '-rc', 'cqp', '-qp_i', '28', '-qp_p', '30'],
+        'libx264': ['-preset', 'ultrafast', '-crf', '28', '-threads', '2'],
+    }
+    encoders = [encoder] if encoder in presets and encoder != 'libx264' else []
+    encoders.append('libx264')
+    flags = (0x08000000 | 0x00004000) if os.name == 'nt' else 0
+    with _PROXY_ENCODE_SEM, TemporaryDirectory(prefix='proxy_', dir=output.parent) as tmp:
+        candidate = Path(tmp) / 'video.mp4'
+        for name in encoders:
+            cancel_manager.check_cancelled()
+            accel = ['-hwaccel', 'auto'] if name != 'libx264' else []
+            cmd = ['ffmpeg', '-nostdin', '-y', '-hide_banner', '-loglevel', 'error', *accel,
+                   '-i', src_video, '-vf', 'scale=-2:360', '-c:v', name, *presets[name],
+                   '-pix_fmt', 'yuv420p', '-an', '-movflags', '+faststart', str(candidate)]
+            with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  creationflags=flags) as proc:
+                cancel_manager.register_proc(proc)
+                try:
+                    proc.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    logger.warning('Tạo proxy bằng %s quá thời gian.', name)
+                finally:
+                    cancel_manager.unregister_proc(proc)
+            cancel_manager.check_cancelled()
+            if proc.returncode == 0 and candidate.is_file() and candidate.stat().st_size > 0:
+                candidate.replace(output)
+                return True
+    return False
+
+
 def _is_url(source: str) -> bool:
     return bool(re.match(r"^https?://", (source or "").strip(), re.IGNORECASE))
+
+
+def _timed_subtitle_cues(srt_path: str | Path, duration: float) -> list[dict[str, Any]]:
+    """Use only non-empty cues that overlap the actual source timeline."""
+    if not srt_path:
+        return []
+    cues = []
+    for cue in parse_srt_cues(srt_path):
+        end = min(cue["end"], duration) if duration > 0 else cue["end"]
+        if 0 <= cue["start"] < end:
+            cues.append({**cue, "end": end})
+    return sorted(cues, key=lambda cue: cue["start"])
+
+
+def _source_signature(video: str | Path) -> str:
+    try:
+        stat = Path(video).stat()
+    except OSError:
+        return ""
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def _local_audio_language(video: str | Path) -> str:
+    try:
+        track = LocalSourceProcessor._run([
+            "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream_tags=language",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(video),
+        ], check=False)
+        return language_code(track.stdout)
+    except InterruptedError:
+        raise
+    except OSError:
+        return ""
+
+
+def _narration_subtitles_allowed(original: str, locale: str, beats: list[dict]) -> bool:
+    if original and language_code(locale) != original:
+        logger.info("⏭ [Phụ đề] Tiếng gốc %s khác giọng đọc %s, bỏ phụ đề.", original, locale)
+        return False
+    return allow_subtitles([{"text": b.get("narration") or b.get("text")} for b in beats], original)
+
+
+def _subtitle_form(form: dict, enabled: bool) -> dict:
+    if enabled:
+        return form
+    return {**form, "subtitles": {**(form.get("subtitles") or {}), "burn_in": False, "enabled": False}}
 
 
 class ReviewPipeline:
@@ -148,31 +242,103 @@ class ReviewPipeline:
 
     def __init__(self, ai_backend: str = ""):
         self.cfg = load_config()
+        self._defer_history = False
+        self._pending_history = None
         self.llm = LLMClient(backend=ai_backend or self.cfg.get("ai_backend", "agy"), allow_hot_switch=True)
+
+    def _draft_captions(self, render_info: dict, run_dir: Path, original: str) -> list[dict]:
+        audio = render_info.get("whisper_audio_path") or render_info.get("output_mp4") or ""
+        try:
+            cues = VoiceEngine.extract_word_aligned_cues(
+                audio, language="", model_size=str(self.cfg.get("whisper_model", "small")),
+                device=str(self.cfg.get("whisper_device", "auto")),
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.info("[Phụ đề] Lỗi căn từ (%s), kiểm tra bản SRT.", exc)
+            cues = []
+        if not cues and render_info.get("srt_path"):
+            cues = parse_srt_cues(render_info["srt_path"])
+        if not allow_subtitles(cues, original):
+            return []
+        atomic_write_json(run_dir / "word_captions.json", cues)
+        return cues
+
+    def _source_transcript_language(self, video, srt_path: Path, original: str, *, skip_transcript: bool) -> str:
+        """Only an automatic transcription of this audio can establish a missing language."""
+        marker = srt_path.with_suffix(".speech.json")
+        signature = _source_signature(video)
+        if srt_path.is_file() or skip_transcript:
+            if original or not signature:
+                return original
+            try:
+                saved = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and saved.get("video") == signature:
+                    return language_code(saved.get("language"))
+            except (ValueError, OSError):
+                pass
+            return ""
+
+        logger.info("🎙️ Chạy Whisper nhận diện lời thoại gốc...")
+        speech_info = {}
+        try:
+            VoiceEngine.transcribe_audio_to_srt(
+                video, srt_path, speech_info=speech_info,
+                model_size=str(self.cfg.get("whisper_model", "small")),
+                device=str(self.cfg.get("whisper_device", "auto")),
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.warning("⚠️ Không đọc được lời thoại gốc (%s), tiếp tục với hình ảnh.", exc)
+            return original
+        if original or not srt_path.is_file() or not srt_path.stat().st_size:
+            return original
+        detected = language_code(speech_info.get("language")) or source_language({}, parse_srt_cues(srt_path))
+        if signature and detected:
+            try:
+                atomic_write_json(marker, {"video": signature, "language": detected})
+            except OSError as exc:
+                logger.info("Không lưu được ngôn ngữ lời thoại (%s).", exc)
+        return detected
 
     def prepare_source(self, source: str, job_dir: Path, skip_transcript: bool = False) -> dict[str, Any]:
         """Ingest either a YouTube/TikTok URL (HD + 360p proxy) or a local video file."""
+        if _is_url(source):
+            # Keep downloads made with original-audio selection separate from older dubbed caches.
+            job_dir = job_dir / "original_media"
         job_dir.mkdir(parents=True, exist_ok=True)
         src_mp4 = job_dir / "source_video.mp4"
         low_mp4 = job_dir / "source_video_low.mp4"
         srt_path = job_dir / "source.srt"
         title_file = job_dir / "meta_title.txt"
+        review = analysis_enabled('review')
 
         if _is_url(source):
-            dl_info: dict[str, Any] = {}
-            if src_mp4.is_file() and src_mp4.stat().st_size > 100_000:
+            dl_info = DownloaderProcessor._read_source_metadata(str(src_mp4), source)
+            if dl_info and src_mp4.stat().st_size > 100_000:
                 logger.info("♻️ Tái sử dụng video nguồn đã tải sẵn: %s", src_mp4.name)
                 video_path = str(src_mp4)
                 proxy_path = str(low_mp4) if low_mp4.is_file() else ""
             else:
                 logger.info("📥 Đang tải video nguồn HD từ URL...")
-                dl_info = DownloaderProcessor.download_high_res_video(source, str(src_mp4)) or {}
+                dl_info = DownloaderProcessor.download_high_res_video(
+                    source, str(src_mp4), preserve_original_language=True,
+                ) or {}
                 video_path = str(src_mp4)
+                # A playable file can be reused even after its metadata was invalidated.
+                # In that case the old title, speech language and SRT no longer identify it.
+                srt_path.unlink(missing_ok=True)
+                srt_path.with_suffix(".speech.json").unlink(missing_ok=True)
+                title_file.unlink(missing_ok=True)
                 proxy_path = ""
 
             duration_hint = float(dl_info.get("duration") or DownloaderProcessor.probe_duration_sec(video_path) or 0.0)
-            if not proxy_path or not os.path.isfile(proxy_path) or os.path.abspath(proxy_path) == os.path.abspath(video_path):
-                if not low_mp4.is_file() or not DownloaderProcessor.low_res_is_usable(str(low_mp4), duration_hint):
+            stale_proxy = (review and proxy_path and os.path.isfile(proxy_path) and duration_hint > 0 and
+                           abs(DownloaderProcessor.probe_duration_sec(proxy_path) - duration_hint) > max(2, duration_hint * .01))
+            if not proxy_path or not os.path.isfile(proxy_path) or os.path.abspath(proxy_path) == os.path.abspath(video_path) or stale_proxy:
+                if stale_proxy or not low_mp4.is_file() or not DownloaderProcessor.low_res_is_usable(str(low_mp4), duration_hint):
                     got_direct_360 = False
                     # Step A: Try downloading native 360p directly first (zero render!) on non-TikTok URLs
                     if not DownloaderProcessor._is_tiktok_url(source):
@@ -188,11 +354,17 @@ class ReviewPipeline:
                                 got_direct_360 = True
                                 logger.info("✅ Đã tải thẳng bản 360p gốc thành công (0% CPU/GPU)!")
                         except Exception as low_exc:
+                            if review and isinstance(low_exc, InterruptedError):
+                                raise
                             logger.info("ℹ️ Không tải thẳng được 360p (%s) → Chuyển sang render proxy 360p bằng GPU...", str(low_exc)[:100])
                     # Step B: Fallback to ultra-fast GPU h264_nvenc proxy render
                     if not got_direct_360:
                         logger.info("⚡ Đang tạo proxy 360p bằng GPU (h264_nvenc)...")
-                        _make_fast_proxy_360p(video_path, str(low_mp4))
+                        if review:
+                            if not _make_review_proxy(video_path, str(low_mp4)):
+                                low_mp4.unlink(missing_ok=True)
+                        else:
+                            _make_fast_proxy_360p(video_path, str(low_mp4))
                 proxy_path = str(low_mp4) if low_mp4.is_file() else video_path
 
             title = str(dl_info.get("title") or "").strip()
@@ -207,39 +379,33 @@ class ReviewPipeline:
                 except OSError:
                     title = ""
             if not title:
-                if skip_transcript:
-                    title = source.rstrip("/").rsplit("/", 1)[-1][:60] or "Video"
-                else:
-                    title = "YouTube Review"
-                    try:
-                        meta = DownloaderProcessor.get_video_info(source) if hasattr(DownloaderProcessor, "get_video_info") else None
-                        if isinstance(meta, dict) and meta.get("title"):
-                            title = str(meta["title"]).strip()
-                            title_file.write_text(title, encoding="utf-8")
-                    except Exception:
-                        pass
+                meta = DownloaderProcessor.get_video_info(source)
+                title = str(meta.get("title") or "").strip()
+                if not title:
+                    raise RuntimeError("Thiếu tiêu đề gốc của video nguồn.")
+                title_file.write_text(title, encoding="utf-8")
             duration = float(dl_info.get("duration") or DownloaderProcessor.probe_duration_sec(video_path) or probe_audio_duration(video_path))
 
             # Single-video mode: fetch YouTube transcript or run Whisper for Có Sub vs No Sub detection
             # Multi-link compilation: skip slow per-clip sub/Whisper (Vision Packed Sheets handles all clips directly!)
-            if not skip_transcript:
-                if not srt_path.is_file():
-                    self._try_fetch_youtube_srt(source, srt_path)
-                if not srt_path.is_file():
-                    logger.info("🎙️ Không có phụ đề YouTube, chạy Whisper bóc lời thoại...")
-                    VoiceEngine.transcribe_audio_to_srt(
-                        video_path,
-                        srt_path,
-                        model_size=str(self.cfg.get("whisper_model", "small")),
-                        device=str(self.cfg.get("whisper_device", "auto")),
-                    )
+            audio_language = str(dl_info.get("_audio_language") or "").strip()
+            original = language_code(audio_language)
+            if not skip_transcript and original and original != "vi" and not srt_path.is_file():
+                self._try_fetch_youtube_srt(source, srt_path, language=audio_language)
+            original = self._source_transcript_language(
+                video_path, srt_path, original, skip_transcript=skip_transcript,
+            )
             return {
                 "source_video": video_path,
+                "source_language": original,
                 "proxy_video": proxy_path if os.path.isfile(proxy_path) else video_path,
                 "srt_path": str(srt_path) if srt_path.is_file() else "",
                 "title": title,
                 "duration_sec": duration,
             }
+
+        if review:
+            return self._prepare_review_local(source, job_dir, skip_transcript)
 
         # Local video file path
         logger.info("📂 Đang nạp file video local...")
@@ -266,17 +432,84 @@ class ReviewPipeline:
                 except Exception:
                     pass
 
-        if not srt_path.is_file():
-            logger.info("🎙️ Không có phụ đề sẵn, chạy Whisper bóc lời thoại...")
-            VoiceEngine.transcribe_audio_to_srt(
-                str(src_mp4),
-                srt_path,
-                model_size=str(self.cfg.get("whisper_model", "small")),
-                device=str(self.cfg.get("whisper_device", "auto")),
-            )
-
+        original = self._source_transcript_language(
+            str(src_mp4), srt_path, _local_audio_language(src_mp4), skip_transcript=skip_transcript,
+        )
         return {
             "source_video": str(src_mp4),
+            "source_language": original,
+            "proxy_video": proxy_path,
+            "srt_path": str(srt_path) if srt_path.is_file() else "",
+            "title": title,
+            "duration_sec": duration,
+        }
+
+    def _prepare_review_local(self, source: str, job_dir: Path, skip_transcript: bool) -> dict[str, Any]:
+        src_mp4 = job_dir / 'source_video.mp4'
+        low_mp4 = job_dir / 'source_video_low.mp4'
+        srt_path = job_dir / 'source.srt'
+        # Local video file path
+        logger.info("📂 Đang nạp file video local...")
+        resolved = LocalSourceProcessor.resolve_source_file(source)
+        title = Path(resolved).stem
+        from review_engine.source_evidence import file_stamp
+        # Key derivatives by the bytes at this path, not just the file name.
+        # A neighboring video's subtitles must never be used for the current source.
+        candidates = (Path(resolved).with_suffix(ext) for ext in (".srt", ".vtt", ".ass", ".ssa"))
+        sidecar = next((str(path) for path in candidates if path.is_file()), "")
+        fingerprint = {'video': file_stamp(resolved), 'sub': file_stamp(sidecar), 'schema': 1}
+        marker = job_dir / 'local_source.json'
+        try:
+            previous = json.loads(marker.read_text(encoding='utf-8'))
+            if not isinstance(previous, dict):
+                previous = {}
+        except (OSError, ValueError):
+            previous = {}
+        if previous.get('video') != fingerprint['video']:
+            if low_mp4.resolve() != Path(resolved).resolve():
+                low_mp4.unlink(missing_ok=True)
+        if previous != fingerprint and (not sidecar or srt_path.resolve() != Path(sidecar).resolve()):
+            srt_path.unlink(missing_ok=True)
+        if (previous.get('video') != fingerprint['video'] or not src_mp4.is_file()
+                or (Path(resolved).suffix.lower() == '.mp4' and src_mp4.stat().st_size != Path(resolved).stat().st_size)):
+            LocalSourceProcessor.ingest_to_source_mp4(resolved, str(src_mp4))
+        duration = LocalSourceProcessor.probe_duration(str(src_mp4))
+
+        # Build 360p proxy for fast AI storyboard + scene detection
+        if not low_mp4.is_file():
+            if not _make_review_proxy(str(src_mp4), str(low_mp4)):
+                low_mp4.unlink(missing_ok=True)
+        proxy_path = str(low_mp4) if low_mp4.is_file() else str(src_mp4)
+
+        # Multi-source jobs skip speech recognition, but supplied captions are still
+        # useful for shot selection and may be the only dialogue on a silent track.
+        if not srt_path.is_file():
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory(prefix="source_sub_", dir=job_dir) as temp:
+                candidate = Path(temp) / "track.srt"
+                if sidecar:
+                    converted = LocalSourceProcessor._convert_sub_file_to_srt(sidecar, str(candidate))
+                    if converted and _timed_subtitle_cues(candidate, duration):
+                        candidate.replace(srt_path)
+                if not srt_path.is_file():
+                    # Embedded tracks may have been stripped during MP4 conversion.
+                    # Read the original container, never a proxy or an unrelated sidecar.
+                    try:
+                        extracted = LocalSourceProcessor._extract_embedded_sub(resolved, str(candidate))
+                        if extracted and _timed_subtitle_cues(candidate, duration):
+                            candidate.replace(srt_path)
+                    except InterruptedError:
+                        raise
+                    except OSError as exc:
+                        logger.warning("Không đọc được phụ đề nhúng của %s (%s).", title, exc)
+
+        original = self._source_transcript_language(
+            str(src_mp4), srt_path, _local_audio_language(src_mp4), skip_transcript=skip_transcript,
+        )
+        atomic_write_json(marker, fingerprint)
+        return {
+            "source_video": str(src_mp4),
+            "source_language": original,
             "proxy_video": proxy_path,
             "srt_path": str(srt_path) if srt_path.is_file() else "",
             "title": title,
@@ -284,17 +517,36 @@ class ReviewPipeline:
         }
 
     @staticmethod
-    def _try_fetch_youtube_srt(url: str, out_srt: Path) -> bool:
+    def _try_fetch_youtube_srt(
+        url: str, out_srt: Path, *, language: str | None = None, request_timeout=None,
+    ) -> bool:
         m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url)
         if not m:
             return False
         vid = m.group(1)
+        code = language_code(language)
+        if not code or code == "vi":
+            return False
+        client = None
         try:
             from youtube_transcript_api import YouTubeTranscriptApi
             from core.voice_engine import _fmt_srt_time
 
-            api = YouTubeTranscriptApi()
-            transcript = api.fetch(vid, languages=["vi", "en"])
+            if request_timeout is not None:
+                from requests import Session
+
+                class CaptionSession(Session):
+                    def request(self, *args, **kwargs):
+                        kwargs.setdefault('timeout', request_timeout)
+                        return super().request(*args, **kwargs)
+
+                client = CaptionSession()
+                api = YouTubeTranscriptApi(http_client=client)
+            else:
+                api = YouTubeTranscriptApi()
+            locale = language.strip().replace("_", "-")
+            languages = list(dict.fromkeys([locale, code]))
+            transcript = api.fetch(vid, languages=languages)
             lines = []
             for idx, item in enumerate(transcript, start=1):
                 start = float(getattr(item, "start", item.get("start", 0.0) if isinstance(item, dict) else 0.0))
@@ -305,26 +557,69 @@ class ReviewPipeline:
             if lines:
                 out_srt.write_text("\n".join(lines), encoding="utf-8")
                 return True
-        except Exception:
-            pass
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if client is not None:
+                logger.info('Không lấy được phụ đề YouTube (%s).', type(exc).__name__)
+        finally:
+            if client is not None:
+                client.close()
         return False
 
     def make_job_dir(self, source: str, form_name: str) -> Path:
-        h = hashlib.md5(f"{source}|{form_name}".encode("utf-8")).hexdigest()[:10]
+        root, identity = TEMP_DIR, source
+        if analysis_enabled('review'):
+            root = TEMP_DIR / 'review_ai'
+            if not _is_url(source) and Path(source).is_file():
+                st = Path(source).stat()
+                identity = f'{source}|{st.st_size}|{st.st_mtime_ns}'
+        h = hashlib.md5(f"{identity}|{form_name}".encode("utf-8")).hexdigest()[:10]
         label = _slugify(Path(source).stem if not _is_url(source) else source.split("/")[-1], 24)
-        return TEMP_DIR / f"{label}_{form_name}_{h}"
+        return root / f"{label}_{form_name}_{h}"
 
-    def _load_variant_history(self, source_dir: Path) -> list[dict[str, Any]]:
+    def _load_variant_history(self, source_dir: Path, *, for_prompt: bool = True) -> list[dict[str, Any]]:
         hist_file = source_dir / "variant_history.json"
         if hist_file.is_file():
             try:
                 import json
                 data = json.loads(hist_file.read_text(encoding="utf-8"))
                 if isinstance(data, list):
+                    if analysis_enabled('review'):
+                        data = [row for row in data if isinstance(row, dict)
+                                and str(row.get('run_index') or 0).isascii() and str(row.get('run_index') or 0).isdigit()]
+                    if for_prompt:
+                        from review_engine.smart_condenser import prompt_variant_label
+                        for row in data:
+                            for key in ("edit_strategy", "angle"):
+                                if isinstance(row, dict) and isinstance(row.get(key), str):
+                                    row[key] = prompt_variant_label(row[key])
                     return data
             except Exception:
                 pass
         return []
+
+    def begin_queued_render(self):
+        # Standalone calls commit at master export. Queue jobs also have a final framing step.
+        self._defer_history = True
+        self._pending_history = None
+
+    def finish_queued_render(self):
+        if self._pending_history:
+            self._write_variant(*self._pending_history)
+        self.abort_queued_render()
+
+    def abort_queued_render(self):
+        self._pending_history = None
+        self._defer_history = False
+
+    def _write_variant(self, source_dir, record):
+        with _RUN_ALLOC_LOCK:
+            history = self._load_variant_history(source_dir, for_prompt=False)
+            if record.get('review_run'):
+                history = [row for row in history if row.get('review_run') != record['review_run']]
+            history.append(record)
+            atomic_write_json(source_dir / 'variant_history.json', history)
 
     def _append_variant_history(
         self,
@@ -333,7 +628,6 @@ class ReviewPipeline:
         editorial_plan: dict[str, Any],
         script: dict[str, Any],
     ) -> None:
-        hist = self._load_variant_history(source_dir)
         beats = script.get("beats") or []
         used_sids = []
         for b in beats:
@@ -351,8 +645,33 @@ class ReviewPipeline:
         for extra_k in ("edit_strategy", "hook_range", "kept_ranges"):
             if editorial_plan.get(extra_k):
                 rec[extra_k] = editorial_plan[extra_k]
-        hist.append(rec)
-        atomic_write_json(source_dir / "variant_history.json", hist)
+        if not script.get('_review_run'):
+            history = self._load_variant_history(source_dir, for_prompt=False)
+            history.append(rec)
+            atomic_write_json(source_dir / 'variant_history.json', history)
+            return
+        rec['review_run'] = script['_review_run']
+        if getattr(self, '_defer_history', False):
+            self._pending_history = (source_dir, rec)
+        else:
+            self._write_variant(source_dir, rec)
+
+    @staticmethod
+    def _finished_review(script, render_info, title, run_dir):
+        final = dict(script, title=title, _review_run=Path(run_dir).name)
+        timeline = render_info.get('planned_beats') or []
+        qa = render_info.get('qa_json_path')
+        if not timeline and qa and Path(qa).is_file():
+            timeline = json.loads(Path(qa).read_text(encoding='utf-8')).get('beats_timeline') or []
+        beats = []
+        for beat in timeline:
+            ids = []
+            for cut in beat.get('planned_shots') or []:
+                ids.extend(cut.get('covered_shot_ids') or [cut.get('shot_id')])
+            beats.append(dict(beat, shot_ids=[i for i in dict.fromkeys(ids) if i] or beat.get('shot_ids', [])))
+        if beats:
+            final['beats'] = beats
+        return final
 
     @staticmethod
     def _check_min_estimated_output(
@@ -380,6 +699,7 @@ class ReviewPipeline:
             )
         return est_final
 
+    @review_scope()
     def run_brain_only(
         self,
         source: str,
@@ -451,6 +771,7 @@ class ReviewPipeline:
         # STEP 1 (Cached per source, 0 tokens): Atomic Shot Indexing + 5x5 (or 4x4 Full HD in Max Quality AI)
         shot_catalog = ShotIndexer.build_catalog(
             proxy_video_path=media["proxy_video"],
+            source_video_path=media["source_video"],
             duration_sec=media["duration_sec"],
             job_dir=source_dir,
             srt_path=media.get("srt_path") or "",
@@ -458,7 +779,7 @@ class ReviewPipeline:
             force=force,
         )
 
-        # STEP 2 (Cached per source, Pass 1): Visual Shot Tagging & Story Understanding
+        # Cached story analysis, overview batches and closer checks of selected shots.
         comp_engine = StoryComprehensionEngine(llm=self.llm)
         comprehension = comp_engine.analyze(
             job_dir=source_dir,
@@ -472,6 +793,7 @@ class ReviewPipeline:
         )
 
         history = self._load_variant_history(source_dir)
+        history = [h for h in history if h.get('review_run') or h.get('shot_ids') or h.get('opening')]
         last_idx = max((int(h.get("run_index") or 0) for h in history), default=0)
 
         if not unique_variant and last_idx >= 1:
@@ -492,12 +814,10 @@ class ReviewPipeline:
                     "shot_catalog": shot_catalog,
                     "comprehension": comprehension,
                     "editorial_plan": json.loads(pf.read_text(encoding="utf-8")),
-                    "script": json.loads(sf.read_text(encoding="utf-8")),
+                    "script": dict(json.loads(sf.read_text(encoding="utf-8")), title=media["title"]),
                 }
 
-        run_index = last_idx + 1
-        run_dir = source_dir / "runs" / f"run_{run_index:02d}"
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_index, run_dir = self._allocate_condense_run_dir(source_dir, prefix='run')
 
         srt_cues = parse_srt_cues(media["srt_path"]) if media.get("srt_path") else []
         avail_voices = rank_capcut_voices_for_ai(locale=loc) if auto_voice_by_ai else None
@@ -505,7 +825,7 @@ class ReviewPipeline:
         story_ai = AdaptiveStorytellerAI(llm=self.llm)
         brain_out = story_ai.create_editorial_and_script(
             job_dir=run_dir,
-            comprehension=comprehension,
+            comprehension=dict(comprehension, source_title=media["title"]),
             shot_catalog=shot_catalog,
             target_duration_sec=dur_target,
             language=lang,
@@ -524,8 +844,6 @@ class ReviewPipeline:
             run_index=run_index,
             force=True,
         )
-
-        self._append_variant_history(source_dir, run_index, brain_out["editorial_plan"], brain_out["script"])
 
         prev_shot_ids: list[str] = []
         for h in history[-2:]:
@@ -546,6 +864,14 @@ class ReviewPipeline:
             "script": brain_out["script"],
         }
 
+    def run_action_story_parts(self, source: str, cfg: dict[str, Any], output_dir: Path,
+                               resume_count: int = 0) -> list[dict[str, Any]]:
+        """Make one independently narrated master per requested Part."""
+        from review_engine.action_story import run_series
+
+        return run_series(self, source, cfg, output_dir, resume_count)
+
+    @review_scope()
     def run_full(
         self,
         source: str,
@@ -584,6 +910,8 @@ class ReviewPipeline:
         max_quality_ai: bool = False,
         split_parts: int = 0,
         force: bool = False,
+        review_audio: dict[str, Any] | None = None,
+        subtitles_enabled: bool = True,
     ) -> dict[str, Any]:
         """Run full automated Shot-First pipeline with AI auto-voice selection & 4-mode Hook."""
         eff_frame_transform = dict(frame_transform) if isinstance(frame_transform, dict) else frame_transform
@@ -700,8 +1028,6 @@ class ReviewPipeline:
         )
         atomic_write_json(run_dir / "script_beats_timed.json", timed_beats)
 
-        eff_t_style = (title_style or "question_hook").strip().lower()
-        eff_t_prompt = str(title_custom_prompt or "").strip()
         beats_list = script.get("beats") or []
         hook_ctx = " | ".join(
             s for s in [
@@ -716,17 +1042,14 @@ class ReviewPipeline:
             for b in beats_list[1:14]
             if str(b.get("narration") or "").strip()
         )
-        final_title = generate_clickbait_title(
-            llm=self.llm,
-            job_dir=run_dir,
-            source_title=str(media.get("title") or script.get("title") or "Video"),
-            hook_context=hook_ctx,
-            body_context=body_ctx or str(editorial_plan.get("chosen_angle") or ""),
-            target_language=resolve_title_language("review", country_locale=loc),
-            title_style=eff_t_style,
-            custom_title_prompt=eff_t_prompt,
-            prev_titles=brain_res.get("prev_titles") or [],
+        original = source_language(media)
+        final_title = media["title"]
+        generate_viral_post_pack(
+            llm=self.llm, job_dir=run_dir, source_title=final_title, source_language=original,
+            hook_context=hook_ctx, body_context=body_ctx or str(editorial_plan.get("chosen_angle") or ""),
         )
+        subtitles_enabled = subtitles_enabled and _narration_subtitles_allowed(original, loc, timed_beats)
+        form = _subtitle_form(form, subtitles_enabled)
         script["title"] = final_title
         video_out_dir, output_mp4 = allocate_output_mp4_path(OUTPUT_DIR, final_title, run_index=run_index)
 
@@ -737,6 +1060,10 @@ class ReviewPipeline:
         )
         editor = BeatLockedEditor(form=form, variant_index=run_index, random_mirror=random_mirror)
         render_info = editor.render(
+            review_llm=self.llm,
+            review_audio=review_audio or {},
+            review_analysis=comprehension,
+            review_sources=[media],
             source_video=media["source_video"],
             proxy_video=media["proxy_video"],
             beats=timed_beats,
@@ -762,17 +1089,7 @@ class ReviewPipeline:
         if (output_mode or "").lower() == "capcut_draft":
             canvas = form.get("canvas") or {}
             drafts_root = capcut_drafts_dir or str(self.cfg.get("capcut_drafts_dir") or default_capcut_drafts_dir())
-            logger.info("🎯 Đang căn phụ đề khớp từng từ (GPU Whisper, 0 token AI)...")
-            whisper_src = render_info.get("whisper_audio_path") or render_info.get("output_mp4") or ""
-            word_cues = VoiceEngine.extract_word_aligned_cues(
-                whisper_src,
-                language=loc,
-                model_size=str(self.cfg.get("whisper_model", "small")),
-                device=str(self.cfg.get("whisper_device", "auto")),
-            )
-            if word_cues:
-                atomic_write_json(run_dir / "word_captions.json", word_cues)
-                logger.info("✅ Đã căn khớp từng từ: %d câu phụ đề chuẩn karaoke CapCut.", len(word_cues))
+            word_cues = self._draft_captions(render_info, run_dir, original) if subtitles_enabled else []
             logger.info("📦 Đang bắn dự án sang CapCut PC Draft (%s)...", capcut_export_style)
             part_markers = []
             if int(split_parts or 0) >= 2:
@@ -791,16 +1108,19 @@ class ReviewPipeline:
             cc_proj_name = final_title if run_index <= 1 else f"{final_title} (v{run_index})"
             draft_dir = export_to_capcut_draft(
                 project_name=cc_proj_name,
+                video_title=final_title,
                 drafts_root=drafts_root,
                 canvas_width=int(render_info.get("canvas_width") or canvas.get("width", 1920)),
                 canvas_height=int(render_info.get("canvas_height") or canvas.get("height", 1080)),
                 fps=int(canvas.get("fps", 30)),
                 mode=capcut_export_style,
                 single_video_path=render_info["output_mp4"],
+                review_bed_path=render_info.get('review_bed_path', ''),
+                review_effects_enabled=(review_audio or {}).get('review_effects', True),
                 segment_manifest=render_info.get("segment_manifest") or [],
-                srt_path=render_info.get("srt_path") or "",
+                srt_path="",
                 word_cues=word_cues,
-                language=loc,
+                language=original,
                 playback_speed=final_speed,
                 audio_volume=float(final_volume_pct) / 100.0,
                 frame_transform=eff_frame_transform,
@@ -822,9 +1142,15 @@ class ReviewPipeline:
             target_language=resolve_title_language("review", country_locale=loc),
         )
 
+        self._append_variant_history(
+            Path(brain_res["source_dir"]), run_index, editorial_plan,
+            self._finished_review(script, render_info, copy_pack['title'], run_dir),
+        )
         return {
             **render_info,
             "run_index": run_index,
+            "source_language": original,
+            "subtitles_enabled": subtitles_enabled,
             "title": copy_pack["title"],
             "hashtags": copy_pack["hashtags"],
             "tiktok_caption": copy_pack["tiktok_caption"],
@@ -901,6 +1227,7 @@ class ReviewPipeline:
 
         return kept
 
+    @review_scope()
     def run_multi_source_full(
         self,
         sources: list[str],
@@ -935,9 +1262,11 @@ class ReviewPipeline:
         max_quality_ai: bool = False,
         split_parts: int = 0,
         force: bool = False,
+        review_audio: dict[str, Any] | None = None,
+        subtitles_enabled: bool = True,
     ) -> dict[str, Any]:
         """Synthesize 2+ source videos into ONE cohesive, best-moments compilation review video."""
-        clean_sources = [s.strip() for s in (sources or []) if s and s.strip()]
+        clean_sources = list(dict.fromkeys(s.strip() for s in (sources or []) if s and s.strip()))
         if not clean_sources:
             raise ValueError("Danh sách link nguồn bị trống.")
         if len(clean_sources) == 1:
@@ -965,6 +1294,8 @@ class ReviewPipeline:
                 final_volume_pct=final_volume_pct,
                 keep_original_audio=keep_original_audio,
                 original_audio_volume_pct=original_audio_volume_pct,
+                review_audio=review_audio,
+                subtitles_enabled=subtitles_enabled,
                 frame_transform=frame_transform,
                 random_mirror=random_mirror,
                 on_media_ready=on_media_ready,
@@ -972,6 +1303,7 @@ class ReviewPipeline:
                 title_custom_prompt=title_custom_prompt,
                 fast_brain=fast_brain,
                 max_quality_ai=max_quality_ai,
+                split_parts=split_parts,
                 force=force,
             )
 
@@ -990,6 +1322,7 @@ class ReviewPipeline:
         dl_workers = min(2 if all_tiktok else 4, len(clean_sources))
         logger.info("🎬 [GỘP %d VIDEO] Bước 1: Tải song song %d luồng & tạo proxy 360p một phát sạch luôn...", len(clean_sources), dl_workers)
 
+        @review_scope()
         def _download_one(idx: int, src: str) -> tuple[int, dict[str, Any] | None, str]:
             logger.info("📥 [Tải %d/%d] %s", idx, len(clean_sources), src[:64])
             try:
@@ -1006,6 +1339,8 @@ class ReviewPipeline:
                     "height": h,
                     "orientation": orient,
                 }, ""
+            except InterruptedError:
+                raise
             except Exception as dl_exc:
                 return idx, None, str(dl_exc)
 
@@ -1020,7 +1355,8 @@ class ReviewPipeline:
         last_finish_ts = time.monotonic()
         try:
             while pending:
-                done, pending = _cf_wait(pending, timeout=5.0)
+                cancel_manager.check_cancelled()
+                done, pending = _cf_wait(pending, timeout=1.0)
                 if done:
                     last_finish_ts = time.monotonic()
                     for fut in done:
@@ -1028,6 +1364,8 @@ class ReviewPipeline:
                         try:
                             i_res, item_res, err_res = fut.result()
                             results_by_idx[i_res] = (item_res, err_res)
+                        except InterruptedError:
+                            raise
                         except Exception as fut_exc:
                             results_by_idx[idx_m] = (None, str(fut_exc))
                 elif (time.monotonic() - last_finish_ts) >= stall_limit_sec:
@@ -1085,6 +1423,10 @@ class ReviewPipeline:
                 skip_master_mp4=skip_master_mp4,
                 final_speed=final_speed,
                 final_volume_pct=final_volume_pct,
+                keep_original_audio=keep_original_audio,
+                original_audio_volume_pct=original_audio_volume_pct,
+                review_audio=review_audio,
+                subtitles_enabled=subtitles_enabled,
                 frame_transform=eff_frame_transform,
                 random_mirror=random_mirror,
                 on_media_ready=on_media_ready,
@@ -1092,6 +1434,7 @@ class ReviewPipeline:
                 title_custom_prompt=title_custom_prompt,
                 fast_brain=fast_brain,
                 max_quality_ai=max_quality_ai,
+                split_parts=split_parts,
                 force=force,
             )
 
@@ -1119,7 +1462,7 @@ class ReviewPipeline:
 
         # Create dedicated merged job folder early so batch Pass 1 has a clean workspace
         combo_hash = hashlib.md5("|".join(clean_sources).encode("utf-8")).hexdigest()[:10]
-        combo_dir = TEMP_DIR / f"combo_{len(clean_sources)}vids_{combo_hash}"
+        combo_dir = TEMP_DIR / "review_ai" / f"combo_{len(clean_sources)}vids_{combo_hash}"
         combo_dir.mkdir(parents=True, exist_ok=True)
 
         # Step 2A: Build fast local ShotIndexes for all kept sources (0 AI tokens, multi_source_mode=True -> ~4.5s smooth shots, skip half-empty individual sheets!)
@@ -1139,6 +1482,7 @@ class ReviewPipeline:
             total_src_dur += float(media.get("duration_sec") or 0.0)
             cat = ShotIndexer.build_catalog(
                 proxy_video_path=media["proxy_video"],
+                source_video_path=media["source_video"],
                 duration_sec=media["duration_sec"],
                 job_dir=s_dir,
                 srt_path=media.get("srt_path") or "",
@@ -1171,7 +1515,7 @@ class ReviewPipeline:
             "shots": merged_shots,
         }
 
-        # Step 2B: Pack ALL usable shots from V1..Vn into dense 5x5 (or 4x4 Full HD in Max Quality AI) sheets & run ONE single CLI Pass 1 call!
+        # Pack representative shots across videos, with an exact list of IDs per request.
         packed_dir = combo_dir / ("packed_sheets_hq" if max_quality_ai else "packed_sheets")
         ShotIndexer.build_packed_multi_sheets(kept_items, packed_dir, max_total_shots=150, max_quality_ai=max_quality_ai)
         merged_comprehension = comp_engine.analyze_packed_multi(
@@ -1205,16 +1549,20 @@ class ReviewPipeline:
         )
 
         history = self._load_variant_history(combo_dir)
+        history = [h for h in history if h.get('review_run') or h.get('shot_ids') or h.get('opening')]
         last_idx = max((int(h.get("run_index") or 0) for h in history), default=0)
-        run_index = last_idx + 1 if unique_variant else max(1, last_idx)
-        run_dir = combo_dir / "runs" / f"run_{run_index:02d}"
-        run_dir.mkdir(parents=True, exist_ok=True)
+        if unique_variant or not last_idx:
+            run_index, run_dir = self._allocate_condense_run_dir(combo_dir, prefix='run')
+        else:
+            run_index = last_idx
+            run_dir = combo_dir / 'runs' / f'run_{run_index:02d}'
+            run_dir.mkdir(parents=True, exist_ok=True)
 
         available_voices = rank_capcut_voices_for_ai(locale=loc) if auto_voice_by_ai else []
         storyteller = AdaptiveStorytellerAI(llm=self.llm)
         story_res = storyteller.create_editorial_and_script(
             job_dir=run_dir,
-            comprehension=merged_comprehension,
+            comprehension=dict(merged_comprehension, source_title=first_media["title"]),
             shot_catalog=merged_catalog,
             target_duration_sec=dur_target,
             language=lang,
@@ -1235,7 +1583,7 @@ class ReviewPipeline:
         )
         script = story_res["script"]
         editorial_plan = story_res["editorial_plan"]
-        self._append_variant_history(combo_dir, run_index, editorial_plan, script)
+
 
         # Resolve 1 consistent CapCut voice locked by topic
         v_cfg = form.get("voice") or {}
@@ -1291,8 +1639,6 @@ class ReviewPipeline:
         )
         atomic_write_json(run_dir / "script_beats_timed.json", timed_beats)
 
-        eff_t_style = (title_style or "question_hook").strip().lower()
-        eff_t_prompt = str(title_custom_prompt or "").strip()
         beats_m = script.get("beats") or []
         hook_ctx_m = " | ".join(
             s for s in [
@@ -1306,17 +1652,17 @@ class ReviewPipeline:
             for b in beats_m[1:14]
             if str(b.get("narration") or "").strip()
         )
-        final_title_m = generate_clickbait_title(
-            llm=self.llm,
-            job_dir=run_dir,
-            source_title=str(first_media.get("title") or script.get("title") or f"Tổng hợp {len(clean_sources)} video"),
-            hook_context=hook_ctx_m,
-            body_context=body_ctx_m or str(editorial_plan.get("compilation_spine") or ""),
-            target_language=resolve_title_language("review", country_locale=loc),
-            title_style=eff_t_style,
-            custom_title_prompt=eff_t_prompt,
-            prev_titles=[str(h.get("title") or "") for h in history if h.get("title")],
+        original = source_language(first_media)
+        final_title_m = first_media["title"]
+        generate_viral_post_pack(
+            llm=self.llm, job_dir=run_dir, source_title=final_title_m, source_language=original,
+            hook_context=hook_ctx_m, body_context=body_ctx_m or str(editorial_plan.get("compilation_spine") or ""),
         )
+        if any(source_language(item["media"]) != original for item in kept_items):
+            logger.info("⏭ [Phụ đề] Các nguồn khác ngôn ngữ, bỏ phụ đề chung.")
+            subtitles_enabled = False
+        subtitles_enabled = subtitles_enabled and _narration_subtitles_allowed(original, loc, timed_beats)
+        form = _subtitle_form(form, subtitles_enabled)
         script["title"] = final_title_m
         video_out_dir, output_mp4 = allocate_output_mp4_path(OUTPUT_DIR, final_title_m, run_index=run_index)
 
@@ -1331,6 +1677,10 @@ class ReviewPipeline:
         )
         editor = BeatLockedEditor(form=form, variant_index=run_index, random_mirror=random_mirror)
         render_info = editor.render(
+            review_llm=self.llm,
+            review_audio=review_audio or {},
+            review_analysis=merged_comprehension,
+            review_sources=[item['media'] for item in kept_items],
             source_video=first_media["source_video"],
             proxy_video=first_media["proxy_video"],
             beats=timed_beats,
@@ -1356,16 +1706,7 @@ class ReviewPipeline:
         if (output_mode or "").lower() == "capcut_draft":
             canvas = form.get("canvas") or {}
             drafts_root = capcut_drafts_dir or str(self.cfg.get("capcut_drafts_dir") or default_capcut_drafts_dir())
-            logger.info("🎯 Đang căn phụ đề khớp từng từ (GPU Whisper, 0 token AI)...")
-            whisper_src = render_info.get("whisper_audio_path") or render_info.get("output_mp4") or ""
-            word_cues = VoiceEngine.extract_word_aligned_cues(
-                whisper_src,
-                language=loc,
-                model_size=str(self.cfg.get("whisper_model", "small")),
-                device=str(self.cfg.get("whisper_device", "auto")),
-            )
-            if word_cues:
-                atomic_write_json(run_dir / "word_captions.json", word_cues)
+            word_cues = self._draft_captions(render_info, run_dir, original) if subtitles_enabled else []
             logger.info("📦 Đang bắn dự án tổng hợp sang CapCut PC Draft...")
             cc_proj_m = final_title_m if run_index <= 1 else f"{final_title_m} (v{run_index})"
             part_markers_m = []
@@ -1384,16 +1725,19 @@ class ReviewPipeline:
                 )
             draft_dir = export_to_capcut_draft(
                 project_name=cc_proj_m,
+                video_title=final_title_m,
                 drafts_root=drafts_root,
                 canvas_width=int(render_info.get("canvas_width") or canvas.get("width", 1920)),
                 canvas_height=int(render_info.get("canvas_height") or canvas.get("height", 1080)),
                 fps=int(canvas.get("fps", 30)),
                 mode=capcut_export_style,
                 single_video_path=render_info["output_mp4"],
+                review_bed_path=render_info.get('review_bed_path', ''),
+                review_effects_enabled=(review_audio or {}).get('review_effects', True),
                 segment_manifest=render_info.get("segment_manifest") or [],
-                srt_path=render_info.get("srt_path") or "",
+                srt_path="",
                 word_cues=word_cues,
-                language=loc,
+                language=original,
                 playback_speed=final_speed,
                 audio_volume=float(final_volume_pct) / 100.0,
                 frame_transform=eff_frame_transform,
@@ -1415,9 +1759,15 @@ class ReviewPipeline:
             target_language=resolve_title_language("review", country_locale=loc),
         )
 
+        self._append_variant_history(
+            combo_dir, run_index, editorial_plan,
+            self._finished_review(script, render_info, copy_pack_m['title'], run_dir),
+        )
         return {
             **render_info,
             "run_index": run_index,
+            "source_language": original,
+            "subtitles_enabled": subtitles_enabled,
             "title": copy_pack_m["title"],
             "hashtags": copy_pack_m["hashtags"],
             "tiktok_caption": copy_pack_m["tiktok_caption"],
@@ -1481,6 +1831,7 @@ class ReviewPipeline:
                             "narration": nar,
                             "max_words": max_w,
                             "visual_focus": str(tb.get("visual_focus") or ""),
+                            "anchor_phrase": (tb.get("action_anchor") or {}).get("phrase", ""),
                         })
             if not overlong_reqs:
                 return timed_beats
@@ -1495,15 +1846,26 @@ class ReviewPipeline:
             if not rewrites:
                 return timed_beats
             changed = 0
-            for b in script.get("beats") or []:
+            from review_engine.review_evidence import keeps_anchor
+            revised_beats = [dict(beat) for beat in script.get('beats') or []]
+            for b in revised_beats:
                 bid = int(b.get("beat_id") or 0)
                 if bid in rewrites and rewrites[bid] != b.get("narration"):
+                    if not keeps_anchor(b, rewrites[bid]):
+                        continue
                     b["narration"] = rewrites[bid]
                     changed += 1
             if changed <= 0:
                 return timed_beats
-            atomic_write_json(run_dir / "script_beats_v3.json", script)
-            return voice_engine.synthesize_beats(script["beats"], run_dir / "beats_audio")
+            # Keep the original WAVs intact until every edited line is ready.
+            revised = voice_engine.synthesize_beats(revised_beats, run_dir / "beats_audio_revised")
+            if len(revised) != len(revised_beats):
+                raise ValueError('Thiếu giọng đọc sau khi rút lời.')
+            atomic_write_json(run_dir / "script_beats_v3.json", dict(script, beats=revised_beats))
+            script['beats'] = revised_beats
+            return revised
+        except InterruptedError:
+            raise
         except Exception as exc:
             logger.warning("⚠️ Bỏ qua bước cân chỉnh Beat vượt độ dài (%s).", exc)
             return timed_beats
@@ -1534,21 +1896,16 @@ class ReviewPipeline:
         src_vid = str(media.get("source_video") or "")
         model_sz = str(self.cfg.get("whisper_model", "small"))
         lang_norm = (language or "").strip().lower()
-        try:
-            st = os.stat(src_vid) if src_vid and os.path.isfile(src_vid) else None
-            src_sig = f"{st.st_size}:{int(st.st_mtime)}" if st else "missing"
-        except Exception:
-            src_sig = "unknown"
-
+        src_sig = _source_signature(src_vid)
         expected_fp = {
-            "schema": "word_cues_v2",
+            "schema": "word_cues_v3",
             "src_sig": src_sig,
             "model_size": model_sz,
             "language": lang_norm,
             "vad": "default_word_ts_7w_42c",
         }
         cache_cues = source_dir / "whisper_source_cues.json"
-        if cache_cues.is_file():
+        if src_sig and cache_cues.is_file():
             try:
                 data = json.loads(cache_cues.read_text(encoding="utf-8"))
                 if (
@@ -1568,14 +1925,18 @@ class ReviewPipeline:
                 model_size=model_sz,
                 device=str(self.cfg.get("whisper_device", "auto")),
             )
+        except InterruptedError:
+            raise
         except Exception as exc:
-            logger.warning("⚠️ Whisper bóc lời gốc lỗi nhẹ (%s), dùng phụ đề SRT sẵn có.", exc)
+            logger.warning("⚠️ Whisper bóc lời gốc lỗi (%s), kiểm tra phụ đề SRT sẵn có.", exc)
 
-        if not cues and media.get("srt_path"):
-            cues = parse_srt_cues(media["srt_path"])
-
-        if cues:
+        if cues and src_sig:
             atomic_write_json(cache_cues, {"fingerprint": expected_fp, "cues": cues})
+        elif not cues and media.get("srt_path"):
+            # A translated sidecar must never be used to infer the audio language.
+            supplied = parse_srt_cues(media["srt_path"])
+            if allow_subtitles(supplied, source_language(media)):
+                return supplied
         return cues
 
     def run_condense_full(
@@ -1583,7 +1944,7 @@ class ReviewPipeline:
         source: str,
         form_name: str = "basic_preview_16x9",
         duration_percent: float = 50.0,
-        subtitle_mode: str = "original",  # original | translate | off
+        subtitle_mode: str = "original",  # original | off
         country_locale: str = "en-US",
         output_mode: str = "render_form",
         capcut_export_style: str = "multi_track",
@@ -1606,7 +1967,6 @@ class ReviewPipeline:
 
         form = load_form(form_name)
         loc = (country_locale or "en-US").strip()
-        lang = loc.split("-")[0].lower() if loc else "en"
         eff_frame_transform = dict(frame_transform) if isinstance(frame_transform, dict) else frame_transform
 
         source_dir = self.make_job_dir(source, form["name"])
@@ -1639,6 +1999,8 @@ class ReviewPipeline:
 
         logger.info("🎙️ [Thu Gọn Gốc] Đang đo mốc câu & khoảng thở từ âm thanh gốc...")
         src_cues = self._load_or_extract_source_cues(media, source_dir, language="")
+        original = source_language(media, src_cues)
+        subtitle_mode = "off" if str(subtitle_mode or "").strip().lower() == "off" else "original"
 
         run_index, run_dir = self._allocate_condense_run_dir(source_dir, prefix="condense")
         prev_cond_hist = self._load_variant_history(source_dir)
@@ -1662,8 +2024,6 @@ class ReviewPipeline:
         for w_msg in plan.warnings:
             logger.warning("ℹ️ [Thu Gọn Gốc] %s", w_msg)
 
-        eff_t_style = (title_style or "question_hook").strip().lower()
-        eff_t_prompt = str(title_custom_prompt or "").strip()
         first_blk = plan.blocks[0] if plan.blocks else None
         open_dialogue = ""
         if first_blk and src_cues:
@@ -1672,26 +2032,14 @@ class ReviewPipeline:
                 for c in src_cues
                 if float(c.get("end") or 0.0) > first_blk.src_start and float(c.get("start") or 0.0) < min(first_blk.src_end, first_blk.src_start + 35.0)
             )[:450]
-        hook_ctx_c = f"{first_blk.summary if first_blk else ''} | Lời mở đầu: {open_dialogue}".strip(" |")
+        hook_ctx_c = f"{first_blk.summary if first_blk else ''} | Opening dialogue: {open_dialogue}".strip(" |")
         body_ctx_c = " → ".join(
             f"[{b.role}] {b.summary}" for b in plan.blocks if b.summary
         )
-        sample_lang_probe = f"{media.get('title', '')} {' '.join(str(c.get('text') or '') for c in (src_cues or [])[:45])}"
-        final_cond_title = generate_clickbait_title(
-            llm=self.llm,
-            job_dir=run_dir,
-            source_title=str(media.get("title") or plan.title or "Video"),
-            hook_context=hook_ctx_c,
-            body_context=body_ctx_c,
-            target_language=resolve_title_language(
-                "condense",
-                country_locale=loc,
-                subtitle_mode=subtitle_mode,
-                sample_text=sample_lang_probe,
-            ),
-            title_style=eff_t_style,
-            custom_title_prompt=eff_t_prompt,
-            prev_titles=[str(h.get("title") or "") for h in prev_cond_hist if h.get("title")],
+        final_cond_title = media["title"]
+        generate_viral_post_pack(
+            llm=self.llm, job_dir=run_dir, source_title=final_cond_title, source_language=original,
+            hook_context=hook_ctx_c, body_context=body_ctx_c,
         )
         plan.title = final_cond_title
         atomic_write_json(run_dir / "condense_plan.json", plan.to_dict())
@@ -1711,7 +2059,7 @@ class ReviewPipeline:
             output_mp4=output_mp4,
             shot_catalog=shot_catalog,
             subtitle_mode=subtitle_mode,
-            target_language=lang,
+            source_language=original,
             planner=planner,
             final_speed=final_speed,
             final_volume_pct=final_volume_pct,
@@ -1736,17 +2084,13 @@ class ReviewPipeline:
                     segment_manifest=render_info.get("segment_manifest") or [],
                     num_parts=int(split_parts),
                     playback_speed=final_speed,
-                    target_language=resolve_title_language(
-                        "condense",
-                        country_locale=loc,
-                        subtitle_mode=subtitle_mode,
-                        sample_text=sample_lang_probe,
-                    ),
+                    target_language=original or "the source language",
                     word_cues=mapped_cues,
                     video_title=final_cond_title,
                 )
             draft_dir = export_to_capcut_draft(
                 project_name=cc_cond_name,
+                video_title=final_cond_title,
                 drafts_root=drafts_root,
                 canvas_width=int(render_info.get("canvas_width") or canvas.get("width", 1920)),
                 canvas_height=int(render_info.get("canvas_height") or canvas.get("height", 1080)),
@@ -1755,8 +2099,8 @@ class ReviewPipeline:
                 single_video_path=render_info["output_mp4"],
                 segment_manifest=render_info.get("segment_manifest") or [],
                 srt_path=render_info.get("srt_path") or "",
-                word_cues=(mapped_cues if subtitle_mode != "off" else []),
-                language=loc,
+                word_cues=mapped_cues,
+                language=original,
                 playback_speed=final_speed,
                 audio_volume=float(final_volume_pct) / 100.0,
                 frame_transform=eff_frame_transform,
@@ -1778,8 +2122,8 @@ class ReviewPipeline:
             source_dir,
             run_index,
             {
-                "chosen_angle": f"Smart Condense {pct:.0f}% — {_cond_strat['name']}",
-                "edit_strategy": _cond_strat["name"],
+                "chosen_angle": f"Smart Condense {pct:.0f}% — {_cond_strat['key']}",
+                "edit_strategy": _cond_strat["key"],
                 "hook_range": _hook_range,
                 "kept_ranges": _kept_ranges,
             },
@@ -1792,12 +2136,7 @@ class ReviewPipeline:
             job_dir=run_dir,
             capcut_draft_path=capcut_draft_path,
             work_mode="condense",
-            target_language=resolve_title_language(
-                "condense",
-                country_locale=loc,
-                subtitle_mode=subtitle_mode,
-                sample_text=sample_lang_probe,
-            ),
+            target_language=original,
         )
 
         return {
@@ -1870,7 +2209,6 @@ class ReviewPipeline:
 
         form = load_form(form_name)
         loc = (country_locale or "en-US").strip()
-        lang = loc.split("-")[0].lower() if loc else "en"
         pct = max(5.0, min(90.0, float(duration_percent or 50.0)))
         eff_frame_transform = dict(frame_transform) if isinstance(frame_transform, dict) else frame_transform
 
@@ -1968,6 +2306,7 @@ class ReviewPipeline:
         combo_dir.mkdir(parents=True, exist_ok=True)
 
         merged_shots: list[dict[str, Any]] = []
+        subtitle_mode = "off" if str(subtitle_mode or "").strip().lower() == "off" else "original"
         cues_by_source: dict[int, list[dict[str, Any]]] = {}
         total_src_dur = 0.0
         for idx, item_pkg in enumerate(kept_items, start=1):
@@ -2023,29 +2362,19 @@ class ReviewPipeline:
             max_quality_ai=max_quality_ai,
         )
 
-        eff_t_style_m = (title_style or "question_hook").strip().lower()
-        eff_t_prompt_m = str(title_custom_prompt or "").strip()
-        prev_mc_hist = self._load_variant_history(combo_dir)
         first_mc_blk = plan.blocks[0] if plan.blocks else None
         hook_ctx_mc = first_mc_blk.summary if first_mc_blk else ""
         body_ctx_mc = " → ".join(f"[{b.source_id}] {b.summary}" for b in plan.blocks if b.summary)
-        first_cues = cues_by_source.get(1) or []
-        sample_mc_probe = f"{kept_items[0]['media'].get('title', '')} {' '.join(str(c.get('text') or '') for c in first_cues[:40])}"
-        final_mc_title = generate_clickbait_title(
-            llm=self.llm,
-            job_dir=run_dir,
-            source_title=str(plan.title or kept_items[0]["media"].get("title") or f"Combo {len(kept_items)} Videos"),
-            hook_context=hook_ctx_mc,
-            body_context=body_ctx_mc,
-            target_language=resolve_title_language(
-                "condense",
-                country_locale=loc,
-                subtitle_mode=subtitle_mode,
-                sample_text=sample_mc_probe,
-            ),
-            title_style=eff_t_style_m,
-            custom_title_prompt=eff_t_prompt_m,
-            prev_titles=[str(h.get("title") or "") for h in prev_mc_hist if h.get("title")],
+        originals = [source_language(item["media"], cues_by_source.get(idx))
+                     for idx, item in enumerate(kept_items, 1)]
+        original = originals[0]
+        if len(set(originals)) > 1:
+            logger.info("⏭ [Phụ đề] Các nguồn khác ngôn ngữ, bỏ phụ đề chung.")
+            subtitle_mode = "off"
+        final_mc_title = kept_items[0]["media"]["title"]
+        generate_viral_post_pack(
+            llm=self.llm, job_dir=run_dir, source_title=final_mc_title, source_language=original,
+            hook_context=hook_ctx_mc, body_context=body_ctx_mc,
         )
         plan.title = final_mc_title
         atomic_write_json(run_dir / "condense_plan.json", plan.to_dict())
@@ -2065,7 +2394,7 @@ class ReviewPipeline:
             output_mp4=output_mp4,
             shot_catalog=merged_catalog,
             subtitle_mode=subtitle_mode,
-            target_language=lang,
+            source_language=original,
             planner=planner,
             final_speed=final_speed,
             final_volume_pct=final_volume_pct,
@@ -2089,17 +2418,13 @@ class ReviewPipeline:
                     segment_manifest=render_info.get("segment_manifest") or [],
                     num_parts=int(split_parts),
                     playback_speed=final_speed,
-                    target_language=resolve_title_language(
-                        "condense",
-                        country_locale=loc,
-                        subtitle_mode=subtitle_mode,
-                        sample_text=sample_mc_probe,
-                    ),
+                    target_language=original or "the source language",
                     word_cues=mapped_cues,
                     video_title=final_mc_title,
                 )
             draft_dir = export_to_capcut_draft(
                 project_name=cc_mc_name,
+                video_title=final_mc_title,
                 drafts_root=drafts_root,
                 canvas_width=int(render_info.get("canvas_width") or canvas.get("width", 1920)),
                 canvas_height=int(render_info.get("canvas_height") or canvas.get("height", 1080)),
@@ -2108,8 +2433,8 @@ class ReviewPipeline:
                 single_video_path=render_info["output_mp4"],
                 segment_manifest=render_info.get("segment_manifest") or [],
                 srt_path=render_info.get("srt_path") or "",
-                word_cues=(mapped_cues if subtitle_mode != "off" else []),
-                language=loc,
+                word_cues=mapped_cues,
+                language=original,
                 playback_speed=final_speed,
                 audio_volume=float(final_volume_pct) / 100.0,
                 frame_transform=eff_frame_transform,
@@ -2135,12 +2460,7 @@ class ReviewPipeline:
             job_dir=run_dir,
             capcut_draft_path=capcut_draft_path,
             work_mode="condense",
-            target_language=resolve_title_language(
-                "condense",
-                country_locale=loc,
-                subtitle_mode=subtitle_mode,
-                sample_text=sample_mc_probe,
-            ),
+            target_language=original,
         )
 
         return {
@@ -2182,6 +2502,7 @@ class ReviewPipeline:
         narration_ratio: float = 0.50,
         on_media_ready: Any | None = None,
         force: bool = False,
+        subtitles_enabled: bool = True,
     ) -> dict[str, Any]:
         """Chế độ 3 — Phóng Sự 50/50: Xen kẽ 50% Tiếng Gốc (4–12s) ↔ 50% Giọng Dẫn + B-Roll cắt nhanh (2–4s/góc)."""
         import random
@@ -2541,9 +2862,10 @@ class ReviewPipeline:
                 })
                 cum_out_sec += eff_d
 
-        # 4B. Single-pass GPU Whisper Word-Level Alignment across the full Ping-Pong timeline (0 AI tokens!)
-        word_cues = fallback_word_cues
-        if timeline_audio_parts:
+        original = source_language(media)
+        subtitles_enabled = subtitles_enabled and _narration_subtitles_allowed(original, loc, fallback_word_cues)
+        word_cues = fallback_word_cues if subtitles_enabled else []
+        if subtitles_enabled and timeline_audio_parts:
             try:
                 tl_concat_txt = clips_dir / "tl_audio_concat.txt"
                 tl_concat_txt.write_text(
@@ -2562,32 +2884,27 @@ class ReviewPipeline:
                 logger.info("🎯 [Phóng Sự 50/50] Đang căn phụ đề khớp từng từ (GPU Whisper, 0 token AI)...")
                 aligned = VoiceEngine.extract_word_aligned_cues(
                     tl_master_wav,
-                    language=loc,
+                    language="",
                     max_words_per_cue=7,
                     max_chars_per_cue=42,
                 )
-                if aligned:
+                if aligned and allow_subtitles(aligned, original):
                     word_cues = aligned
+            except InterruptedError:
+                raise
             except Exception as w_exc:
                 logger.warning("⚠️ [Phóng Sự 50/50] Whisper word-align gặp lỗi (%s) — dùng phụ đề dự phòng.", w_exc)
 
-        # 5. Generate Curiosity-Question Title & Hashtags + Part Markers + Export CapCut PC Draft
-        hook_ctx = str(doc_plan.get("title_hint") or (blocks[0].get("transcript_text") if blocks else "") or "").strip()
+        hook_ctx = str(blocks[0].get("transcript_text") or "") if blocks else ""
         body_ctx = " → ".join(
             str(b.get("narration") or b.get("transcript_text") or "").strip()
             for b in blocks[:12]
             if str(b.get("narration") or b.get("transcript_text") or "").strip()
         )[:900]
-        final_title = generate_clickbait_title(
-            llm=self.llm,
-            job_dir=run_dir,
-            source_title=str(media.get("title") or Path(src_video).stem),
-            hook_context=hook_ctx,
-            body_context=body_ctx,
-            target_language=lang_name,
-            title_style="question_hook",
-            custom_title_prompt=str(self.cfg.get("title_custom_prompt") or ""),
-            prev_titles=[str(h.get("title") or "") for h in history if h.get("title")],
+        final_title = media["title"]
+        generate_viral_post_pack(
+            llm=self.llm, job_dir=run_dir, source_title=final_title, source_language=original,
+            hook_context=hook_ctx, body_context=body_ctx,
         )
         video_out_dir, output_mp4 = allocate_output_mp4_path(OUTPUT_DIR, final_title, run_index=run_index)
         cc_name = final_title if run_index <= 1 else f"{final_title} (v{run_index})"
@@ -2610,6 +2927,7 @@ class ReviewPipeline:
         drafts_root = capcut_drafts_dir or str(self.cfg.get("capcut_drafts_dir") or default_capcut_drafts_dir())
         draft_dir = export_to_capcut_draft(
             project_name=cc_name,
+            video_title=final_title,
             drafts_root=drafts_root,
             canvas_width=cw,
             canvas_height=ch,
@@ -2617,7 +2935,7 @@ class ReviewPipeline:
             mode="multi_track",
             segment_manifest=segment_manifest,
             word_cues=word_cues,
-            language=loc,
+            language=original,
             playback_speed=eff_speed,
             audio_volume=float(final_volume_pct) / 100.0,
             frame_transform=eff_frame_transform,
@@ -2645,6 +2963,9 @@ class ReviewPipeline:
             "output_mp4": str(output_mp4) if Path(output_mp4).is_file() else "",
             "run_index": run_index,
             "title": copy_pack_d["title"],
+            "source_language": original,
+            "subtitles_enabled": subtitles_enabled,
+            "word_cues": word_cues,
             "hashtags": copy_pack_d["hashtags"],
             "tiktok_caption": copy_pack_d["tiktok_caption"],
             "caption_txt_path": copy_pack_d["caption_txt_path"],

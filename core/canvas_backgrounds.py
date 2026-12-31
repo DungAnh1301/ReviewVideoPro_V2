@@ -3,7 +3,7 @@
 Supports all 4 CapCut Canvas (Nền) modes:
 1. `blur`  — Live Gaussian-blurred source video frame (4 preset levels + custom strength 4..80)
 2. `color` — Solid color (with quick CapCut color swatches + custom picker)
-3. `style` — 12 built-in high-res aesthetic CapCut-style procedural templates (rendered to BGR/PNG)
+3. `style` — Built-in procedural patterns and gradients (rendered to BGR/PNG)
 4. `image` — Custom user background image (.jpg/.png/.webp)
 
 Works identically for both real-time Studio preview (scaled fast) and Phase 2 FFmpeg GPU NVENC export (1080x1920).
@@ -11,6 +11,7 @@ Works identically for both real-time Studio preview (scaled fast) and Phase 2 FF
 
 from __future__ import annotations
 
+import math
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -19,8 +20,11 @@ from typing import Any
 import cv2
 import numpy as np
 
+from core import canvas_library
+from core.canvas_patterns import PATTERN_CATEGORY, PATTERN_GROUPS, render_pattern_bgr
 
-CANVAS_STYLES: list[dict[str, str]] = [
+
+_CLASSIC_STYLES = [
     {"key": "neon_purple",   "label": "💜 Tím Neon",       "swatch": "#7C3AED"},
     {"key": "sunset_glow",   "label": "🌅 Hoàng Hôn",      "swatch": "#F97316"},
     {"key": "ocean_deep",    "label": "🌊 Đại Dương",      "swatch": "#0284C7"},
@@ -34,6 +38,14 @@ CANVAS_STYLES: list[dict[str, str]] = [
     {"key": "crimson_stage", "label": "🎭 Đỏ Sân Khấu",    "swatch": "#DC2626"},
     {"key": "vaporwave",     "label": "🌆 Vaporwave",      "swatch": "#EC4899"},
 ]
+
+CANVAS_STYLES = [
+    {"key": key, "label": label, "category": category}
+    for category, entries in PATTERN_GROUPS.items()
+    for key, label in entries
+]
+CANVAS_STYLES.extend({**style, "category": "Cơ bản"} for style in _CLASSIC_STYLES)
+STYLE_LABELS = {style["key"]: style["label"] for style in CANVAS_STYLES}
 
 QUICK_BG_COLORS: list[tuple[str, str]] = [
     ("Đen", "#000000"),
@@ -92,11 +104,16 @@ def _add_glow_orbs(img: np.ndarray, orbs: list[tuple[float, float, float, str, f
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-@lru_cache(maxsize=48)
+@lru_cache(maxsize=12)
 def render_style_background_bgr(style_key: str, width: int = 360, height: int = 640) -> np.ndarray:
     """Generate a deterministic CapCut-style canvas background image (BGR uint8)."""
     w, h = max(32, int(width)), max(32, int(height))
     key = str(style_key or "neon_purple")
+    if canvas_library.is_background(key):
+        image = canvas_library.load_image(key, w, h)
+        return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    if key in PATTERN_CATEGORY:
+        return render_pattern_bgr(key, w, h)
 
     if key == "neon_purple":
         img = _linear_grad(w, h, "#0F0728", "#3B0764", True, "#090D1F")
@@ -158,28 +175,103 @@ def render_style_background_bgr(style_key: str, width: int = 360, height: int = 
     return img
 
 
+def style_settings(cfg: dict[str, Any]) -> tuple[str, int, int]:
+    """Use identical limits in the editor, both preview paths and the PNG exporter."""
+    def percent(name: str, low: int, high: int) -> int:
+        try:
+            return min(high, max(low, int(cfg.get(name, low))))
+        except (TypeError, ValueError, OverflowError):
+            return low
+
+    key = str(cfg.get("bg_style") or "neon_purple")
+    if key not in STYLE_LABELS and not canvas_library.is_background(key):
+        key = "vaporwave"  # Same fallback as the legacy renderer.
+    return key, percent("bg_style_zoom_pct", 100, 250), percent("bg_style_dim_pct", 0, 80)
+
+
+def background_label(cfg: dict[str, Any]) -> str:
+    mode = str(cfg.get("bg_mode") or "blur")
+    if mode == "style":
+        key, _, _ = style_settings(cfg)
+        return STYLE_LABELS.get(key) or canvas_library.asset_label(key)
+    return mode.upper()
+
+
+def render_configured_style_bgr(cfg: dict[str, Any], width: int, height: int) -> np.ndarray:
+    key, zoom, dim = style_settings(cfg)
+    image = render_style_background_bgr(key, width, height)
+    if zoom > 100:
+        # Crop the center before resizing to avoid allocating an oversized canvas.
+        crop_w, crop_h = round(width * 100 / zoom), round(height * 100 / zoom)
+        left, top = (width - crop_w) // 2, (height - crop_h) // 2
+        cropped = image[top:top + crop_h, left:left + crop_w]
+        image = cv2.resize(cropped, (width, height), interpolation=cv2.INTER_CUBIC)
+    if dim:
+        image = cv2.convertScaleAbs(image, alpha=1 - dim / 100)
+    return image
+
+
+def render_style_preview_bgr(cfg: dict[str, Any], canvas_width: int, canvas_height: int) -> np.ndarray:
+    size = (canvas_width // 3, canvas_height // 3)
+    key, _, _ = style_settings(cfg)
+    if key not in PATTERN_CATEGORY and not canvas_library.is_background(key):
+        # Keep the existing fast preview for the more expensive legacy gradients.
+        return render_configured_style_bgr(cfg, *size)
+    # Thin lines must be cropped at export resolution before downsampling.
+    background = render_configured_style_bgr(cfg, canvas_width, canvas_height)
+    return cv2.resize(background, size, interpolation=cv2.INTER_AREA)
+
+
+def blur_work_size(width: int, height: int) -> tuple[int, int]:
+    """Keep the blur working surface identical in preview and export."""
+    width, height = max(16, int(width)), max(16, int(height))
+    scale = min(1.0, 180.0 / min(width, height))
+    return (max(16, round(width * scale / 2) * 2),
+            max(16, round(height * scale / 2) * 2))
+
+
+def blur_sigma(strength: int, width: int, height: int) -> float:
+    """Gaussian sigma scaled to the canvas's shorter side.
+
+    The four existing preset values are fitted to CapCut PC's four canvas blur
+    levels on the same source frame. Values between presets remain adjustable.
+    This is a visual approximation of the observed effect.
+    """
+    sigma_at_360 = float(np.interp(max(4, min(80, int(strength))),
+                                 (4, 12, 26, 44, 68, 80),
+                                 (1.0, 3.0, 13.5, 23.0, 27.0, 31.0)))
+    return sigma_at_360 * min(width, height) / 360.0
+
+
+def blur_ffmpeg_filter(width: int, height: int, strength: int) -> str:
+    """Build the live background branch using the same geometry and sigma."""
+    bw, bh = blur_work_size(width, height)
+    sigma = blur_sigma(strength, bw, bh)
+    edge = math.ceil(4 * sigma)
+    # Extend edge pixels so FFmpeg's recursive Gaussian matches OpenCV's border.
+    return (f"format=gbrp,scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=area,"
+            f"crop={bw}:{bh}:x=floor((iw-ow)/2):y=floor((ih-oh)/2),"
+            f"pad=iw+{2 * edge}:ih+{2 * edge}:{edge}:{edge},"
+            f"fillborders=left={edge}:right={edge}:top={edge}:bottom={edge}:mode=smear,"
+            f"gblur=sigma={sigma:.6f}:steps=6,crop={bw}:{bh}:{edge}:{edge},"
+            f"scale={width}:{height}:flags=bilinear,setsar=1")
+
+
 def render_live_blur_bgr(src_bgr: np.ndarray, out_w: int, out_h: int, strength: int = 24) -> np.ndarray:
-    """Render a real CapCut-style Gaussian blurred background from the live video frame."""
+    """Cover-fit and blur the ungraded live frame, preserving its brightness."""
+    out_w, out_h = max(16, int(out_w)), max(16, int(out_h))
     if src_bgr is None or src_bgr.size == 0:
         return render_style_background_bgr("ocean_deep", out_w, out_h)
     sh, sw = src_bgr.shape[:2]
-    # Center-crop source to fill out_w x out_h without distortion
-    scale = max(out_w / max(1.0, float(sw)), out_h / max(1.0, float(sh)))
-    nw, nh = max(out_w, int(round(sw * scale))), max(out_h, int(round(sh * scale)))
-    # Downsample first for ultra-fast smooth Gaussian blur (CapCut style!)
-    # Work ở ~110px cạnh ngắn: nền đã blurred nên không thấy khác biệt (~0.4/255) mà nhanh gấp ~4x cho preview real-time
-    work_scale = min(1.0, 110.0 / max(1.0, float(min(nw, nh))))
-    ww, wh = max(16, int(round(nw * work_scale))), max(16, int(round(nh * work_scale)))
-    resized = cv2.resize(src_bgr, (ww, wh), interpolation=cv2.INTER_AREA)
-    cw, ch = max(8, int(round(out_w * work_scale))), max(8, int(round(out_h * work_scale)))
-    x0 = max(0, (ww - cw) // 2)
-    y0 = max(0, (wh - ch) // 2)
-    cropped = resized[y0 : y0 + ch, x0 : x0 + cw]
-    sigma = max(1.5, (max(4, min(80, int(strength))) / 2.2) * work_scale * 2.2)
-    blurred = cv2.GaussianBlur(cropped, (0, 0), sigmaX=sigma)
-    # Slight darkening (like CapCut blur canvas) so foreground pops
-    blurred = np.clip(blurred.astype(np.float32) * 0.82, 0, 255).astype(np.uint8)
-    return cv2.resize(blurred, (max(16, int(out_w)), max(16, int(out_h))), interpolation=cv2.INTER_LINEAR)
+    bw, bh = blur_work_size(out_w, out_h)
+    scale = max(bw / sw, bh / sh)
+    nw, nh = max(bw, round(sw * scale)), max(bh, round(sh * scale))
+    resized = cv2.resize(src_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+    x0, y0 = (nw - bw) // 2, (nh - bh) // 2
+    cropped = resized[y0:y0 + bh, x0:x0 + bw]
+    blurred = cv2.GaussianBlur(cropped.astype(np.float32), (0, 0), sigmaX=blur_sigma(strength, bw, bh),
+                               borderType=cv2.BORDER_REPLICATE)
+    return cv2.resize(np.rint(blurred).astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_LINEAR)
 
 
 def export_canvas_bg_png(cfg: dict[str, Any], out_path: str | Path) -> str:
@@ -190,8 +282,12 @@ def export_canvas_bg_png(cfg: dict[str, Any], out_path: str | Path) -> str:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     if mode == "style":
-        bgr = render_style_background_bgr(str(cfg.get("bg_style") or "neon_purple"), w, h)
-        cv2.imwrite(str(p), bgr)
+        bgr = render_configured_style_bgr(cfg, w, h)
+        # OpenCV's filename API can fail for Vietnamese Windows paths.
+        ok, encoded = cv2.imencode(".png", bgr)
+        if not ok:
+            raise OSError(f"Không tạo được ảnh nền: {p}")
+        encoded.tofile(p)
         return str(p)
     if mode == "image":
         src_p = str(cfg.get("bg_image_path") or "")

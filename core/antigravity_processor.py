@@ -684,7 +684,7 @@ class AntigravityProcessor:
         return {
             "start_sec": round(start, 3),
             "end_sec": round(min(float(video_duration or start + duration), start + duration), 3),
-            "reason": str(data.get("reason") or "Cảnh cao trào do Gemini lựa chọn").strip(),
+            "reason": str(data.get("reason") or "Highlight selected by Gemini").strip(),
             "confidence": max(0.0, min(1.0, float(data.get("confidence", 0.0) or 0.0))),
         }
 
@@ -697,13 +697,13 @@ class AntigravityProcessor:
             "the proxy timeline exactly. Prefer decisive physical action, confrontation, impact, reveal, "
             "danger, surprise, or a powerful reaction.\n"
             "CRITICAL EXCLUSIONS FOR THE HOOK:\n"
-            "1. STRICTLY FORBIDDEN - NO ADS / SPONSORS (TRÁNH QUẢNG CÁO): NEVER select an advertisement, sponsor segment, "
+            "1. STRICTLY FORBIDDEN - NO ADS / SPONSORS: NEVER select an advertisement, sponsor segment, "
             "product placement, merch pitch, Patreon shoutout, or discount code read (e.g. host pitching NordVPN, "
             "mobile games, saying 'thanks to our sponsor', 'use code', etc.). Choosing an ad hook is a complete failure.\n"
-            "2. STRICTLY FORBIDDEN - NO TEXT OVERLAYS / CHE CHỮ: NEVER select any interval with hardcoded subtitles, "
+            "2. STRICTLY FORBIDDEN - NO TEXT OVERLAYS: NEVER select any interval with hardcoded subtitles, "
             "giant burned-in text banners, crawling news tickers, warning text cards, watermarks, or graphic text overlays "
             "covering the screen or subject. The hook MUST be visually clean without distracting text.\n"
-            "3. STRICTLY FORBIDDEN - NO CENSOR BLUR / CHE MỜ: NEVER select an interval with censor blur, "
+            "3. STRICTLY FORBIDDEN - NO CENSOR BLUR: NEVER select an interval with censor blur, "
             "pixelation, mosaic, blackout, or graphic warning screens covering the action or faces. The hook MUST be 100% visually clean.\n"
             "4. STRICTLY FORBIDDEN - NO TALKING HEADS: NEVER select someone just sitting and talking into a microphone "
             "or facing the camera telling a story. The hook MUST show the actual physical incident, action, confrontation, "
@@ -715,7 +715,7 @@ class AntigravityProcessor:
             f"Video duration: {float(video_duration or 0.0):.3f} seconds. "
             f"Required hook duration: {float(hook_duration):.3f} seconds. "
             "Return only one JSON object using exactly this schema: "
-            '{"start_sec": 0.0, "end_sec": 0.0, "reason": "brief visual reason", '
+            '{"start_sec": 0.0, "end_sec": 0.0, "reason": "brief visual reason in English", '
             '"confidence": 0.0}. The end must equal start plus the required duration.'
         )
         raw = cls.analyze_local_video(system_prompt, user_prompt, job_dir, video_path)

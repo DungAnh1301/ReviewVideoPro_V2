@@ -5,13 +5,10 @@ segments on the final CapCut timeline (already accounting for `playback_speed`) 
 selects optimal cut points between segments so:
 1. Parts have balanced durations (no tiny stubs).
 2. Every cut lands strictly on a clean beat/segment boundary (never mid-word).
-3. Part `k-1` ends on a suspenseful cliffhanger while Part `k` opens with a strong,
-   curiosity-sparking hook (ideally framed as a crisp question in `target_language`).
+3. The cut guide describes each part's opening and main events in `target_language`.
 
-The resulting markers are exported onto a dedicated plain Text track (`flag=0`) in
-CapCut PC (`PART 1 — ...`, `PART 2 — ...?`, `PART 3 — ...?`), spanning each part's
-exact duration so the editor can snap to the edge between `PART 1` and `PART 2`
-and split cleanly in 1 click.
+The plain Text track spans each part's exact duration. Its labels use the
+source video title and part number, independently of the cut guide.
 """
 
 from __future__ import annotations
@@ -118,6 +115,11 @@ def _deterministic_balanced_cuts(
     return cuts
 
 
+def format_part_label(video_title: str, part_index: int) -> str:
+    title = str(video_title or "").strip()
+    return f"{title} - Part {part_index}" if title else f"Part {part_index}"
+
+
 def format_part_plan_text(markers: list[dict[str, Any]]) -> str:
     """Render human-readable multi-part cut guide following the standard Đoạn / Mở đầu ấn tượng / Nội dung chính template."""
     lines: list[str] = []
@@ -125,7 +127,7 @@ def format_part_plan_text(markers: list[dict[str, Any]]) -> str:
         idx = int(m.get("part_index") or 1)
         t0 = _fmt_mmss(float(m.get("start") or 0.0))
         t1 = _fmt_mmss(float(m.get("end") or 0.0))
-        title = str(m.get("hook_question") or m.get("label") or f"Part {idx}").strip()
+        title = str(m.get("label") or f"Part {idx}").strip()
         hook_open = str(m.get("hook_opening") or m.get("reason") or title).strip()
         main_body = str(m.get("main_content") or "").strip()
         lines.append(f"Đoạn {idx}: {title}")
@@ -190,10 +192,9 @@ def plan_capcut_part_markers(
                 "part_index": k,
                 "start": round((k - 1) * step, 3),
                 "end": round(total_dur if k == eff_req else k * step, 3),
-                "hook_question": "",
                 "hook_opening": "",
                 "main_content": "",
-                "label": f"PART {k}",
+                "label": format_part_label(video_title, k),
                 "reason": "Chia đều thời lượng",
             }
             for k in range(1, eff_req + 1)
@@ -203,52 +204,47 @@ def plan_capcut_part_markers(
     fallback_cuts = _deterministic_balanced_cuts(blocks, eff_parts, total_dur, min_part_sec=floor_sec)
 
     ai_cuts: list[int] | None = None
-    ai_hooks: dict[int, str] = {}
     ai_openings: dict[int, str] = {}
     ai_mains: dict[int, str] = {}
     ai_reasons: dict[int, str] = {}
 
     if llm is not None:
         timeline_lines = [
-            f"[{b['idx']:02d}] {_fmt_mmss(b['start'])}–{_fmt_mmss(b['end'])} | {b['text'] or '(hình ảnh chuyển cảnh)'}"
+            f"[{b['idx']:02d}] {_fmt_mmss(b['start'])}–{_fmt_mmss(b['end'])} | {b['text'] or '(visual transition)'}"
             for b in blocks[:80]
         ]
         sys_p = (
-            "Bạn là Đạo Diễn Dựng Phim Ngắn TikTok / YouTube Shorts chuyên chia video dài thành nhiều Đoạn (Part 1, Part 2, Part 3...).\n"
-            "NHIỆM VỤ:\n"
-            f"1) Chia timeline dưới đây thành ĐÚNG {eff_parts} Đoạn (Part) nối tiếp nhau phủ kín toàn bộ timeline. "
-            f"BẮT BUỘC MỖI PART PHẢI DÀI ÍT NHẤT {_fmt_mmss(floor_sec)} ({floor_sec:.0f} giây, đã tính tốc độ phát) — tuyệt đối không tạo Part ngắn hơn {floor_sec:.0f}s!\n"
-            "2) Chọn điểm cắt (`start_block_idx` của Part 2, Part 3...) tại ranh giới giữa 2 đoạn sao cho:\n"
-            "   - MỞ ĐẦU MỖI ĐOẠN (giây đầu tiên của Part đó) PHẢI rơi đúng vào khoảnh khắc có hình ảnh hoặc lời nói ấn tượng nhất (Hook giữ chân người xem ngay lập tức, KHÔNG bắt đầu bằng câu đệm nhàm chán hay cụt ý).\n"
-            "   - Cuối Part trước khép lại ở nhịp cao trào / bỏ lửng gây tò mò khiến người xem muốn xem tiếp Part sau.\n"
-            f"3) Với MỖI Đoạn (từ 1 đến {eff_parts}), cung cấp:\n"
-            f"   - `hook_question`: Tên tiêu đề ngắn gọn cho đoạn (6–12 từ, <= 64 ký tự, ngôn ngữ **{target_language}**), ưu tiên đặt CÂU HỎI KHÉO LÉO, tự nhiên hướng tới người xem (kết thúc bằng '?', không lặp khuôn mẫu sáo rỗng) để hiển thị lên thanh Text `PART k` trên CapCut PC.\n"
-            "   - `hook_opening`: Mô tả ngắn gọn hình ảnh/âm thanh/câu nói 'Hook' giữ chân người xem ngay giây đầu tiên của đoạn này.\n"
-            "   - `main_content`: Tóm tắt ngắn gọn các sự kiện diễn ra tiếp theo theo thứ tự thời gian, tập trung vào điểm thu hút.\n"
-            "CHỈ TRẢ VỀ JSON HỢP LỆ."
+            "You edit long videos into a series of short parts for TikTok and YouTube Shorts.\n"
+            f"1) Split the entire timeline into exactly {eff_parts} consecutive parts with no gaps or overlaps. "
+            f"Each part must last at least {_fmt_mmss(floor_sec)} ({floor_sec:.0f} seconds) after the playback speed adjustment.\n"
+            "2) Cut only at block boundaries. Use zero-based start_block_idx values in strictly increasing order, starting at 0. "
+            "Open each part with a striking image or line in the first second. Avoid filler and incomplete thoughts. "
+            "End the preceding part at a dramatic beat or cliffhanger that invites the viewer to continue.\n"
+            f"3) For every part from 1 through {eff_parts}, provide these fields in {target_language}:\n"
+            "   - hook_opening: Briefly describe the image, sound or line that hooks the viewer in the first second.\n"
+            "   - main_content: Summarize the following events in chronological order, emphasizing the highlights.\n"
+            "Return only valid JSON."
         )
         usr_p = (
-            f"TIÊU ĐỀ VIDEO: {video_title}\n"
-            f"TỔNG THỜI LƯỢNG TIMELINE CAPCUT: {_fmt_mmss(total_dur)} ({total_dur:.1f}s) | SỐ ĐOẠN (PART) CẦN CHIA: {eff_parts}\n"
-            f"THỜI LƯỢNG TRUNG BÌNH MỖI ĐOẠN: ~{total_dur / eff_parts:.1f}s\n\n"
-            "DANH SÁCH CÁC ĐOẠN TRÊN TIMELINE:\n"
+            f"VIDEO TITLE: {video_title}\n"
+            f"CAPCUT TIMELINE DURATION: {_fmt_mmss(total_dur)} ({total_dur:.1f}s) | REQUIRED PARTS: {eff_parts}\n"
+            f"AVERAGE PART DURATION: ~{total_dur / eff_parts:.1f}s\n\n"
+            "TIMELINE BLOCKS:\n"
             + "\n".join(timeline_lines)
-            + "\n\nTrả về JSON đúng cấu trúc:\n"
+            + "\n\nUse this JSON structure, with one entry per part:\n"
             "{\n"
             '  "parts": [\n'
             '    {\n'
             '      "part_index": 1,\n'
             '      "start_block_idx": 0,\n'
-            '      "hook_question": "Tiêu đề ngắn gọn / câu hỏi khéo léo cho Đoạn 1?",\n'
-            '      "hook_opening": "Mô tả hình ảnh/câu nói Hook ấn tượng ngay giây đầu tiên của Đoạn 1",\n'
-            '      "main_content": "Diễn biến chính theo thứ tự thời gian của Đoạn 1"\n'
+            '      "hook_opening": "The first striking image or line in Part 1",\n'
+            '      "main_content": "The key events of Part 1 in chronological order"\n'
             '    },\n'
             '    {\n'
             '      "part_index": 2,\n'
             '      "start_block_idx": 5,\n'
-            '      "hook_question": "Tiêu đề ngắn gọn / câu hỏi khéo léo cho Đoạn 2?",\n'
-            '      "hook_opening": "Mô tả hình ảnh/câu nói Hook ấn tượng ngay giây đầu tiên của Đoạn 2",\n'
-            '      "main_content": "Diễn biến chính theo thứ tự thời gian của Đoạn 2"\n'
+            '      "hook_opening": "The first striking image or line in Part 2",\n'
+            '      "main_content": "The key events of Part 2 in chronological order"\n'
             '    }\n'
             "  ]\n"
             "}"
@@ -261,11 +257,6 @@ def plan_capcut_part_markers(
                 for idx_p, item in enumerate(raw_parts[:eff_parts], start=1):
                     if not isinstance(item, dict):
                         continue
-                    hq = " ".join(str(item.get("hook_question") or item.get("title") or "").split()).strip()
-                    if len(hq) > 72:
-                        hq = hq[:69].rsplit(" ", 1)[0].rstrip(" ,;:-") + ("?" if "?" in hq else "...")
-                    if hq:
-                        ai_hooks[idx_p] = hq
                     ho = " ".join(str(item.get("hook_opening") or "").split()).strip()
                     if ho:
                         ai_openings[idx_p] = ho
@@ -313,8 +304,6 @@ def plan_capcut_part_markers(
         t_end = blocks[start_indices[k]]["start"] if k < eff_parts else total_dur
         if t_end <= t_start + 0.2:
             t_end = min(total_dur, t_start + 1.0)
-        hq = ai_hooks.get(k, "").strip()
-        label = f"{hq} - Part {k}" if hq else f"Part {k}"
         start_seg_idx = int(blocks[b_start]["orig_idx"])
         end_seg_idx = int(blocks[start_indices[k]]["orig_idx"]) if k < eff_parts else len(segment_manifest or [])
         markers.append({
@@ -323,10 +312,9 @@ def plan_capcut_part_markers(
             "end": round(t_end, 3),
             "start_seg_idx": start_seg_idx,
             "end_seg_idx": end_seg_idx,
-            "hook_question": hq,
             "hook_opening": ai_openings.get(k, ""),
             "main_content": ai_mains.get(k, ""),
-            "label": label,
+            "label": format_part_label(video_title, k),
             "reason": ai_reasons.get(k, ""),
         })
 

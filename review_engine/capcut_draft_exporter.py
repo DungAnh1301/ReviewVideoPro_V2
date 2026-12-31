@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from review_engine.part_splitter import format_part_label
 from review_engine.story_comprehension_engine import parse_srt_cues
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -422,7 +423,7 @@ def _write_flash_overlay_png(dst_path: Path, width: int = 16, height: int = 16) 
 
 def _make_part_marker_material(mat_id: str, text: str) -> dict[str, Any]:
     """Create a plain CapCut PC Text material (`type='text'`) for Part 1/2/3 cut-point guidance."""
-    clean = " ".join((text or "").replace("\r", " ").replace("\n", " ").split())
+    clean = (text or "").strip()
     content_obj = {
         "text": clean,
         "styles": [
@@ -458,6 +459,68 @@ def _make_part_marker_material(mat_id: str, text: str) -> dict[str, Any]:
     }
 
 
+def _review_bed_duration_us(path: Path) -> int:
+    """Check the PCM data before creating a draft or copying its video clips."""
+    import wave
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Thiếu tệp âm nền Review AI: {path}")
+    try:
+        with wave.open(str(path), "rb") as audio:
+            frames = audio.getnframes()
+            if frames:
+                audio.setpos(frames - 1)
+                if len(audio.readframes(1)) == audio.getsampwidth() * audio.getnchannels():
+                    return _us(frames / audio.getframerate())
+    except (EOFError, wave.Error) as exc:
+        raise ValueError(f"Không đọc được tệp WAV nền Review AI: {path}") from exc
+    raise ValueError(f"Tệp WAV nền Review AI bị trống hoặc thiếu dữ liệu: {path}")
+
+
+def _review_draft_gain(bed: Path, segments: list[dict[str, Any]], requested: float) -> float:
+    """Reserve headroom for simultaneous peaks on independently editable tracks."""
+    import logging
+    import wave
+
+    import numpy as np
+    from core.cancel_manager import check_cancelled
+
+    def peak(path: Path) -> float:
+        try:
+            with wave.open(str(path), 'rb') as stream:
+                if stream.getsampwidth() != 2:
+                    return 1.0
+                highest = 0
+                while block := stream.readframes(65536):
+                    check_cancelled()
+                    samples = np.frombuffer(block, dtype='<i2')
+                    highest = max(highest, int(samples.max()), -int(samples.min()))
+                return highest / 32768.
+        except InterruptedError:
+            raise
+        except (OSError, EOFError, ValueError, wave.Error):
+            return 1.0
+
+    foreground = 0.
+    for seg in segments:
+        check_cancelled()
+        # Beats play in sequence. Embedded hook/quote audio is compressed, so
+        # budget full scale on its own interval even when its peak is unknown.
+        level = peak(Path(seg['audio_path'])) if seg.get('audio_path') else 0.
+        if seg.get('has_embedded_audio'):
+            level += 1.
+        foreground = max(foreground, level)
+    combined = foreground + peak(bed)
+    # CapCut drafts have no master limiter. Leave headroom for speed conversion.
+    safe = min(requested, .82 / combined) if combined else requested
+    if safe < requested:
+        logging.getLogger(__name__).info(
+            'Review AI · Giới hạn âm lượng dự án CapCut từ %.0f%% xuống %.1f%% để tránh vỡ tiếng.',
+            requested * 100, safe * 100,
+        )
+    return safe
+
+
 def export_to_capcut_draft(
     project_name: str,
     drafts_root: str | Path,
@@ -474,6 +537,10 @@ def export_to_capcut_draft(
     audio_volume: float = 1.0,
     frame_transform: dict[str, Any] | None = None,
     part_markers: list[dict[str, Any]] | None = None,
+    *,
+    video_title: str | None = None,
+    review_bed_path: str = "",
+    review_effects_enabled: bool = True,
 ) -> Path:
     """Create a complete CapCut PC draft directory ready to open and edit in CapCut."""
     from studios.frame_studio import normalize_frame_transform
@@ -495,6 +562,9 @@ def export_to_capcut_draft(
     }
     uniform_scale_obj = {"on": bool(ft["uniform_scale"]), "value": 1.0}
 
+    # A single-video draft already contains the mix in its master MP4.
+    bed_src = Path(review_bed_path) if mode == "multi_track" and segment_manifest and review_bed_path else None
+    bed_us = _review_bed_duration_us(bed_src) if bed_src else 0
     root = Path(drafts_root or default_capcut_drafts_dir())
     root.mkdir(parents=True, exist_ok=True)
 
@@ -524,6 +594,8 @@ def export_to_capcut_draft(
     eff_speed = max(0.5, min(2.0, float(playback_speed or 1.0)))
     # CapCut PC audio volume: 1.0 = 0 dB, 2.0 = +6 dB, 4.0 = +12 dB, 10.0 = +20 dB (CapCut max slider!)
     eff_vol = max(0.1, min(10.0, float(audio_volume if audio_volume is not None else 1.0)))
+    if bed_src:
+        eff_vol = _review_draft_gain(bed_src, segment_manifest, eff_vol)
     eff_fps = max(1, int(round(float(fps or 30))))
     frame_cursor = 0
     cursor_us = 0
@@ -602,7 +674,7 @@ def export_to_capcut_draft(
                 "clip": dict(clip_obj),
                 "uniform_scale": dict(uniform_scale_obj),
                 "volume": (
-                    float(seg["embedded_audio_volume"])
+                    (min(eff_vol, float(seg["embedded_audio_volume"])) if bed_src else float(seg["embedded_audio_volume"]))
                     if (seg.get("has_embedded_audio") and seg.get("embedded_audio_volume") is not None)
                     else (eff_vol if seg.get("has_embedded_audio") else 0.0)
                 ),
@@ -758,22 +830,15 @@ def export_to_capcut_draft(
                 "key": uuid.uuid4().hex,
             })
 
-    # Dedicated plain Text track (`flag=0`) above the timeline:
-    # - When `part_markers` is provided (split_parts >= 2): spans each Part (`PART 1 — ...`, `PART 2 — ...?`).
-    # - When `part_markers` is empty (split_parts == 0): still creates 1 full-timeline Title text bar so
-    #   the editor always gets a ready-to-style Title overlay in CapCut PC!
+    # Keep the original title separate from the folder name and its run suffix.
+    if video_title is None:
+        video_title = re.sub(r"\s*\(v\d+\)\s*$", "", str(project_name or "")).replace("？", "?")
+    title = video_title.strip()
     part_text_segments: list[dict[str, Any]] = []
     effective_markers = list(part_markers or [])
     is_part_split_track = bool(effective_markers)
-    if not effective_markers and cursor_us > 0:
-        clean_title_bar = re.sub(r"\s*\(v\d+\)\s*$", "", str(project_name or "")).replace("？", "?").strip()
-        if clean_title_bar:
-            effective_markers = [{
-                "part_index": 1,
-                "start": 0.0,
-                "end": cursor_us / 1_000_000.0,
-                "label": clean_title_bar,
-            }]
+    if not effective_markers and title and cursor_us > 0:
+        effective_markers = [{"part_index": 1, "start": 0.0, "end": cursor_us / 1_000_000.0}]
 
     if effective_markers and cursor_us > 0:
         # Snap EVERY Part boundary to the EXACT integer microsecond boundary of `video_segments`:
@@ -815,7 +880,8 @@ def export_to_capcut_draft(
 
         snapped_spans: list[tuple[str, int, int]] = []
         for idx_pm, pm in enumerate(effective_markers):
-            lbl = str(pm.get("label") or f"PART {pm.get('part_index', idx_pm + 1)}").strip()
+            # Old marker sets may carry AI-generated questions in their labels.
+            lbl = format_part_label(title, idx_pm + 1) if is_part_split_track else title
             s_us = 0 if idx_pm == 0 else _resolve_seg_boundary_us(pm.get("start_seg_idx"), float(pm.get("start") or 0.0))
             if idx_pm == len(effective_markers) - 1:
                 e_us = cursor_us
@@ -930,41 +996,66 @@ def export_to_capcut_draft(
                     }],
                 })
 
-                # 2) Cinematic Whoosh SFX WAV (0.36s centered on hook_cut_us)
-                whoosh_wav = _synthesize_hook_whoosh_wav(res_dir / "sfx_hook_whoosh.wav", duration_sec=0.36)
-                wh_mat_id = _uid()
-                audios_mat.append({
-                    "id": wh_mat_id,
-                    "type": "sound",
-                    "path": str(whoosh_wav.resolve()),
-                    "name": whoosh_wav.name,
-                    "duration": 360_000,
-                })
-                wh_start = max(0, hook_cut_us - 180_000)
-                wh_dur = min(360_000, max(120_000, cursor_us - wh_start))
-                tracks.append({
-                    "id": _uid(),
-                    "type": "audio",
-                    "attribute": 0,
-                    "flag": 0,
-                    "name": "Hook Whoosh",
-                    "is_default_name": False,
-                    "segments": [{
+                # Review AI already handles cut effects and any per-channel mute.
+                if not bed_src and review_effects_enabled:
+                    # 2) Cinematic Whoosh SFX WAV (0.36s centered on hook_cut_us)
+                    whoosh_wav = _synthesize_hook_whoosh_wav(res_dir / "sfx_hook_whoosh.wav", duration_sec=0.36)
+                    wh_mat_id = _uid()
+                    audios_mat.append({
+                        "id": wh_mat_id,
+                        "type": "sound",
+                        "path": str(whoosh_wav.resolve()),
+                        "name": whoosh_wav.name,
+                        "duration": 360_000,
+                    })
+                    wh_start = max(0, hook_cut_us - 180_000)
+                    wh_dur = min(360_000, max(120_000, cursor_us - wh_start))
+                    tracks.append({
                         "id": _uid(),
-                        "material_id": wh_mat_id,
-                        "extra_material_refs": [],
-                        "source_timerange": {"start": 0, "duration": wh_dur},
-                        "target_timerange": {"start": wh_start, "duration": wh_dur},
-                        "volume": 0.55,
-                        "speed": 1.0,
-                        "visible": True,
-                    }],
-                })
+                        "type": "audio",
+                        "attribute": 0,
+                        "flag": 0,
+                        "name": "Hook Whoosh",
+                        "is_default_name": False,
+                        "segments": [{
+                            "id": _uid(),
+                            "material_id": wh_mat_id,
+                            "extra_material_refs": [],
+                            "source_timerange": {"start": 0, "duration": wh_dur},
+                            "target_timerange": {"start": wh_start, "duration": wh_dur},
+                            "volume": 0.55,
+                            "speed": 1.0,
+                            "visible": True,
+                        }],
+                    })
             except Exception:
                 pass
 
     if voice_segments:
         tracks.append({"id": _uid(), "type": "audio", "attribute": 0, "flag": 0, "name": "", "is_default_name": True, "segments": voice_segments})
+    if bed_src:
+        if not cursor_us:
+            raise ValueError("Dự án Review AI thiếu đoạn hình để ghép âm nền.")
+        # Already ducked against the narration at final playback speed. Match the
+        # voice slider once and trim to the visual endpoint without stretching.
+        bed_dst = res_dir / "review_bed.wav"
+        with bed_src.open("rb") as source, bed_dst.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        bed_id = _uid()
+        audios_mat.append({
+            "id": bed_id, "type": "extract_music", "name": bed_dst.name,
+            "path": str(bed_dst.resolve()), "duration": bed_us,
+        })
+        bed_range = {"start": 0, "duration": min(cursor_us, bed_us)}
+        tracks.append({
+            "id": _uid(), "type": "audio", "attribute": 0, "flag": 0,
+            "name": "Âm nền Review AI", "is_default_name": False,
+            "segments": [{
+                "id": _uid(), "material_id": bed_id, "extra_material_refs": [],
+                "source_timerange": dict(bed_range), "target_timerange": dict(bed_range),
+                "volume": eff_vol, "speed": 1.0, "visible": True,
+            }],
+        })
     if text_segments:
         # flag=1 is CapCut PC's dedicated Subtitle/Captions track flag (flag=0 = plain Text!)
         tracks.append({"id": _uid(), "type": "text", "attribute": 0, "flag": 1, "name": "", "is_default_name": True, "segments": text_segments})

@@ -1,5 +1,6 @@
 edge-tts
 faster-whisper
+langdetect
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
 yt-dlp

@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Trạng thái đăng TikTok trong ngày (tính theo UTC+0) của từng Nick BKT.
+"""Trạng thái trong ngày UTC của từng Nick BKT.
+
+Xuất dự án CapCut thành công cũng hoàn thành lượt của nick trên giao diện.
+Lưu riêng thời điểm xuất để không tạo Part hoặc báo đã tải lên TikTok.
 
 Nguồn sự thật là `manifest.json` trong thư mục output của từng Job:
 - `uploaded_parts`: danh sách Part đã đăng thành công lên TikTok Studio.
@@ -145,6 +148,40 @@ def read_manifest_upload_info(output_dir: Any) -> dict[str, Any]:
     return dict(info)
 
 
+def is_capcut_draft(output_dir: Any) -> bool:
+    """Both files are written by the exporter before it returns the project path."""
+    folder = str(output_dir or "").strip()
+    if not folder:
+        return False
+    try:
+        for name in ("draft_content.json", "draft_meta_info.json"):
+            path = Path(folder) / name
+            if not path.is_file() or not path.stat().st_size:
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _capcut_export_time(job: dict[str, Any]) -> datetime | None:
+    if job.get("status") != "completed":
+        return None
+    if job.get("capcut_exported_at"):
+        return _parse_dt(job["capcut_exported_at"])
+    # Older jobs stored only the project folder. Ignore MP4 output and never
+    # use the current channel settings or the last edit time of a draft.
+    if job.get("mp4_parts_json") not in (None, "", "[]", []) or not is_capcut_draft(job.get("output_dir")):
+        return None
+    try:
+        meta = Path(job["output_dir"]) / "draft_meta_info.json"
+        created_us = int(json.loads(meta.read_text(encoding="utf-8-sig")).get("tm_draft_create") or 0)
+        if created_us > 0:
+            return datetime.fromtimestamp(created_us / 1_000_000, timezone.utc)
+    except (OSError, ValueError, AttributeError, TypeError, OverflowError):
+        pass
+    return _parse_dt(job.get("updated_at"))
+
+
 def _empty_status(account_id: int) -> dict[str, Any]:
     return {
         "account_id": int(account_id),
@@ -153,10 +190,58 @@ def _empty_status(account_id: int) -> dict[str, Any]:
         "last_post_at_any": None,   # lần đăng gần nhất mọi ngày
         "parts_today": 0,
         "job_ids_today": [],
+        "last_capcut_at": None,
+        "capcut_job_ids_today": [],
     }
 
 
-def _merge_job_into_status(st: dict[str, Any], job: dict[str, Any], today: date) -> None:
+def is_job_upload_continuation(job: dict[str, Any]) -> bool:
+    """Recognize a partial upload of this job whose rendered files are still available."""
+    folder = str(job.get("output_dir") or "").strip()
+    if not folder:
+        return False
+    try:
+        manifest = json.loads((Path(folder) / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False
+        for saved, current in (("job_id", "id"), ("account_id", "account_id")):
+            if manifest.get(saved) and int(manifest[saved]) != int(job.get(current) or 0):
+                return False
+        total = int(manifest.get("total_parts") or 0)
+        uploaded = manifest.get("uploaded_parts")
+        if (not isinstance(uploaded, list) or not uploaded or total < 2
+                or any(type(i) is not int or not 1 <= i <= total for i in uploaded)
+                or len(set(uploaded)) >= total):
+            return False
+        raw_parts = job.get("mp4_parts_json")
+        db_parts = json.loads(raw_parts) if raw_parts else []
+        saved_parts = manifest.get("parts") or []
+        if not isinstance(db_parts, list) or not isinstance(saved_parts, list):
+            return False
+        parts = db_parts or sorted(str(p) for p in Path(folder).glob("*.mp4"))
+        if saved_parts and parts != saved_parts:
+            return False
+        if len(parts) != total or len(set(parts)) != total:
+            return False
+        # Match the worker's inexpensive file checks. Duration checks run in the worker.
+        parent = Path(folder).resolve()
+        return all(isinstance(p, str) and Path(p).resolve().parent == parent
+                   and Path(p).is_file() and Path(p).stat().st_size > 50_000 for p in parts)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _merge_job_into_status(st: dict[str, Any], job: dict[str, Any], today: date, include_capcut: bool) -> None:
+    if include_capcut:
+        exported = _capcut_export_time(job)
+        if exported is not None:
+            if exported.date() == today:
+                st["posted_today"] = True
+                st["last_capcut_at"] = max(st["last_capcut_at"] or exported, exported)
+                jid = int(job.get("id") or 0)
+                if jid and jid not in st["capcut_job_ids_today"]:
+                    st["capcut_job_ids_today"].append(jid)
+            return
     info = read_manifest_upload_info(job.get("output_dir"))
     parts = info.get("uploaded_parts") or []
     if not parts:
@@ -192,11 +277,14 @@ def get_accounts_today_status(
     account_ids: list[int] | None = None,
     today: date | None = None,
     jobs: list[dict[str, Any]] | None = None,
+    *,
+    include_capcut: bool = True,
 ) -> dict[int, dict[str, Any]]:
     """Tính trạng thái đăng hôm nay cho nhiều Nick BKT trong 1 lượt đọc jobs + manifest.
 
     - `account_ids=None`: tính cho tất cả account có trong danh sách jobs.
     - `jobs`: truyền sẵn `db.list_jobs(...)` nếu nơi gọi đã có để tránh query lặp.
+    - include_capcut=False dành cho kiểm tra đăng TikTok thật trước khi chạy hàng đợi.
     """
     today = today or now_utc().date()
     if jobs is None:
@@ -225,7 +313,7 @@ def get_accounts_today_status(
         if aid not in out:
             out[aid] = _empty_status(aid)
         try:
-            _merge_job_into_status(out[aid], j, today)
+            _merge_job_into_status(out[aid], j, today, include_capcut)
         except Exception:
             continue
     return out
@@ -242,6 +330,9 @@ def get_account_today_status(db: Any, account_id: int, today: date | None = None
 def format_today_status_short(st: dict[str, Any] | None) -> str:
     st = st or {}
     if st.get("posted_today"):
+        draft = st.get("last_capcut_at")
+        if isinstance(draft, datetime) and not st.get("parts_today"):
+            return f"✅ Đã đăng · CapCut {draft:%H:%M} UTC"
         lp = st.get("last_post_at")
         t_str = lp.strftime("%H:%M") if isinstance(lp, datetime) else ""
         parts = int(st.get("parts_today") or 0)
@@ -259,6 +350,15 @@ def format_today_status_tooltip(st: dict[str, Any] | None, today: date | None = 
     d = today or now_utc().date()
     d_str = d.strftime("%d/%m/%Y")
     if st.get("posted_today"):
+        draft = st.get("last_capcut_at")
+        draft_line = ""
+        if isinstance(draft, datetime):
+            ids = ", ".join(f"#{jid}" for jid in st.get("capcut_job_ids_today") or [])
+            draft_line = f"Đã xuất CapCut ngày {d_str} lúc {draft:%H:%M:%S} UTC"
+            if ids:
+                draft_line += f" (Job {ids})"
+            if not st.get("parts_today"):
+                return draft_line + "\nTính vào Đã đăng hôm nay. Chưa ghi nhận lượt đăng lên TikTok."
         lp = st.get("last_post_at")
         t_str = lp.strftime("%H:%M:%S") if isinstance(lp, datetime) else "—"
         parts = int(st.get("parts_today") or 0)
@@ -266,6 +366,8 @@ def format_today_status_tooltip(st: dict[str, Any] | None, today: date | None = 
         out = f"📤 Hôm nay {d_str} (UTC+0): ĐÃ ĐĂNG lúc {t_str} UTC — {parts} Part"
         if jids:
             out += " (Job " + ", ".join(f"#{x}" for x in jids) + ")"
+        if draft_line:
+            out += "\n" + draft_line
         return out
     out = f"⚪ Hôm nay {d_str} (UTC+0): CHƯA ĐĂNG video nào lên TikTok."
     la = st.get("last_post_at_any")

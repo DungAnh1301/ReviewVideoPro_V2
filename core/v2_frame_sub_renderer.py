@@ -2,7 +2,7 @@
 
 Produces ready-to-upload TikTok/YouTube MP4 parts directly (NO CapCut PC required!):
 - Canvas aspect ratios: 9:16, 3:4, 4:3, 4:5, 1:1, 16:9
-- All 5 CapCut Canvas background modes: blur (live Gaussian), style (12 presets), image, color, black
+- Canvas backgrounds (blur, patterns, image, color, black) and transparent frames
 - Exact AutoTT/CapCut Crop + Independent X/Y Scale + Offset framing
 - Real 33x33x33 3D LUT (.cube) export from `core.color_grading` (Smart HDR + 8-Color HSL + Sharpen + Vignette)
 - High-DPI Pillow Title Pill overlay (no separate Part badge)
@@ -14,16 +14,23 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import textwrap
+import time
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-from core import cancel_manager, canvas_backgrounds, capcut_lut_filters, color_grading, hardware_manager
+from core import cancel_manager, canvas_backgrounds, canvas_library, capcut_lut_filters, capcut_text_animations, capcut_text_styles, color_grading, hardware_manager
+
+from review_engine.review_features import CURRENT_MODE, analysis_enabled
 
 logger = logging.getLogger("V2FrameSubRenderer")
 
@@ -65,12 +72,12 @@ def _fmt_ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def _probe_video_info(video_path: str | Path) -> tuple[int, int, float]:
+def _probe_video_info(video_path: str | Path, *, video_only: bool = False) -> tuple[int, int, float]:
     """Return `(width, height, duration_sec)` using ffprobe."""
     cmd = [
         "ffprobe", "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "stream=width,height:format=duration",
+        "-show_entries", "stream=width,height,duration:format=duration",
         "-of", "json",
         str(video_path),
     ]
@@ -81,7 +88,8 @@ def _probe_video_info(video_path: str | Path) -> tuple[int, int, float]:
             st = (data.get("streams") or [{}])[0]
             w = int(st.get("width") or 1920)
             h = int(st.get("height") or 1080)
-            dur = float((data.get("format") or {}).get("duration") or 0.0)
+            timing = st if video_only else data.get("format") or {}
+            dur = float(timing.get("duration") or 0.0)
             return w, h, dur
     except Exception:
         pass
@@ -93,13 +101,6 @@ CAPCUT_LIMITER_FILTER = (
     "asoftclip=type=tanh,"
     "alimiter=level_in=1:level_out=0.95:limit=0.95:attack=5:release=50"
 )
-
-
-def _strip_part_suffix(text: str) -> str:
-    """Bỏ 'Part N' / 'Phần N' đã có sẵn trong tiêu đề để tránh hiện Part 2 lần."""
-    s = str(text or "")
-    s = re.sub(r"(?i)\s*[-–—|:]?\s*\b(?:part|phần|tập)\s*\d+\b", "", s)
-    return re.sub(r"\s+", " ", s).strip(" -–—|:")
 
 
 def format_part_badge(part_fmt: str, idx: int) -> str:
@@ -142,7 +143,7 @@ def _pick_multinational_font(text: str, country_code: str, font_size: int) -> Im
     """Chuẩn 100% AutoTT (video_renderer.py:259-285): tự chọn font đa quốc gia (Việt/Anh/Nhật/Hàn/Trung/Thái/Nga/Ả Rập) không bao giờ lỗi dấu hay ô vuông."""
     fonts_dir = Path(r"C:\Windows\Fonts")
     cc = (country_code or "US").strip().upper()
-    if re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", text) or cc in ("JP", "CN", "TW", "ZH"):
+    if re.search(r"[\u4e00-\u9fff\u3000-\u30ff\uff01-\uff60]", text) or cc in ("JP", "CN", "TW", "ZH"):
         candidates = ["YuGothB.ttc", "msgothic.ttc", "msyhbd.ttc"]
     elif re.search(r"[\uac00-\ud7af]", text) or cc == "KR":
         candidates = ["malgunbd.ttf", "malgun.ttf"]
@@ -208,19 +209,19 @@ def _wrap_text_by_pixels(
     max_width_px: int,
 ) -> list[str]:
     """Word-wrap text using REAL measured pixel widths via `draw.textbbox()` so text NEVER overflows."""
-    words = text.split()
+    words = re.findall(r"\s*\S+", text.strip())
     if not words:
         return []
     lines: list[str] = []
     cur = words[0]
     for w in words[1:]:
-        cand = f"{cur} {w}"
+        cand = cur + w
         bw = draw.textbbox((0, 0), cand, font=font)[2]
         if bw <= max_width_px:
             cur = cand
         else:
             lines.append(cur)
-            cur = w
+            cur = w.lstrip()
     lines.append(cur)
     return lines
 
@@ -235,19 +236,42 @@ def _hex_to_rgba(hx: str, alpha: int = 242) -> tuple[int, int, int, int]:
         return 5, 110, 217, alpha
 
 
+def title_header_colors(frame_cfg: dict[str, Any]) -> tuple[str, str]:
+    """Resolve saved title colors while retaining the original preset defaults."""
+    background = str(frame_cfg.get("part_header_bg_color") or "#056ED9").strip().upper()
+    foreground = str(frame_cfg.get("part_header_text_color") or "#FFFFFF").strip().upper()
+    style = str(frame_cfg.get("part_header_style") or "white_pill").strip().lower()
+    # Older installations stored the AutoTT palette even for fixed-color pills.
+    # An explicit choice distinguishes that same palette from the old defaults.
+    if not frame_cfg.get("part_header_custom_colors") and (background, foreground) == ("#056ED9", "#FFFFFF"):
+        presets = {"white_pill": ("#FFFFFF", "#000000"), "dark_pill": ("#0F172A", "#FFFFFF")}
+        return presets.get(style, (background, foreground))
+    return background, foreground
+
+
 def render_title_overlay_png(
     title_text: str,
     frame_cfg: dict[str, Any],
     out_png: str | Path,
     part_label: str = "",
     country_code: str = "US",
+    *,
+    combined_part_label: str = "",
+    source_title: bool = False,
 ) -> str | None:
     """Render crisp transparent Title Card + AutoTT Part Badge PNG (supports AutoTT sharp_sync, rounded_custom, white_pill, dark_pill, shadow_text)."""
-    clean_title = _normalize_title_punctuation(re.sub(r"\s*#\S+", "", str(title_text or "")).strip())
+    clean_title = str(title_text or "").strip()
+    if not source_title:
+        # Legacy callers pass a complete caption. V2 supplies its tags separately.
+        clean_title = _normalize_title_punctuation(re.sub(r"(?:\s+#[^\W\d]\w*)+$", "", clean_title))
+    combined_part = _normalize_title_punctuation(str(combined_part_label or "").strip())
+    if combined_part and frame_cfg.get("show_part_badge", True):
+        clean_title = f"{clean_title} - {combined_part}" if clean_title else combined_part
     show_title = bool(clean_title) and bool(frame_cfg.get("show_part_header", True))
     clean_part = str(part_label or "").strip()
     show_part = bool(clean_part) and bool(frame_cfg.get("show_part_badge", True))
-    if not show_title and not show_part:
+    frame_key = str(frame_cfg.get("frame_overlay") or "")
+    if not show_title and not show_part and not frame_key:
         return None
 
     cw = int(frame_cfg.get("canvas_width") or 1080)
@@ -256,6 +280,7 @@ def render_title_overlay_png(
     draw = ImageDraw.Draw(img)
     cx = cw // 2
     style = str(frame_cfg.get("part_header_style") or "white_pill").strip().lower()
+    title_background, title_foreground = title_header_colors(frame_cfg)
     is_sharp = (style == "sharp_sync")
 
     if show_title:
@@ -277,7 +302,21 @@ def render_title_overlay_png(
             if (len(lines) <= 3 and widest <= max_text_w) or fsize <= 20:
                 break
             fsize -= 3
-        lines = lines[:3]
+        if source_title and widest > max_text_w:
+            # A title without spaces (e.g. Japanese) can still exceed one line
+            # at the minimum font size. Keep every character inside the card.
+            wrapped = []
+            for line in lines:
+                chunk = ""
+                for char in line:
+                    if chunk and font.getlength(chunk + char) + 2 * bold > max_text_w:
+                        wrapped.append(chunk)
+                        chunk = ""
+                    chunk += char
+                wrapped.append(chunk)
+            lines = wrapped
+        if not source_title:
+            lines = lines[:3]
         if lines:
             metrics = []
             max_lw = 0
@@ -318,11 +357,8 @@ def render_title_overlay_png(
 
             stroke_fill = None
             if style in ("sharp_sync", "rounded_custom"):
-                bg_rgba = _hex_to_rgba(str(frame_cfg.get("part_header_bg_color") or "#056ED9"), 255 if is_sharp else 248)
-                fg_rgba = _hex_to_rgba(str(frame_cfg.get("part_header_text_color") or "#FFFFFF"), 255)
-                if abs(bg_rgba[0] - fg_rgba[0]) + abs(bg_rgba[1] - fg_rgba[1]) + abs(bg_rgba[2] - fg_rgba[2]) < 25:
-                    lum = 0.299 * bg_rgba[0] + 0.587 * bg_rgba[1] + 0.114 * bg_rgba[2]
-                    fg_rgba = (15, 23, 42, 255) if lum > 150 else (255, 255, 255, 255)
+                bg_rgba = _hex_to_rgba(title_background, 255 if is_sharp else 248)
+                fg_rgba = _hex_to_rgba(title_foreground, 255)
                 if rad > 0:
                     draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg_rgba)
                 else:
@@ -330,13 +366,13 @@ def render_title_overlay_png(
                 txt_fill = fg_rgba
             elif style == "white_pill":
                 rad_wp = max(20, int(fsize * 0.44))
-                draw.rounded_rectangle([x0, y0, x1, y1], radius=rad_wp, fill=(255, 255, 255, 255))
-                txt_fill = (0, 0, 0, 255)
+                draw.rounded_rectangle([x0, y0, x1, y1], radius=rad_wp, fill=_hex_to_rgba(title_background, 255))
+                txt_fill = _hex_to_rgba(title_foreground, 255)
             elif style == "dark_pill":
-                draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=(15, 23, 42, 228), outline=(148, 163, 184, 160), width=2)
-                txt_fill = (255, 255, 255, 255)
+                draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=_hex_to_rgba(title_background, 228), outline=(148, 163, 184, 160), width=2)
+                txt_fill = _hex_to_rgba(title_foreground, 255)
             else:
-                txt_fill = _hex_to_rgba(str(frame_cfg.get("part_header_text_color") or "#FFFFFF"), 255)
+                txt_fill = _hex_to_rgba(title_foreground, 255)
                 stroke_fill = (0, 0, 0, 255)
 
             cur_y = y0 + pad_y
@@ -372,6 +408,11 @@ def render_title_overlay_png(
             prad = max(12, int(p_fsize * 0.26))
             draw.rounded_rectangle([px0, py0, px0 + pbox_w, py0 + pbox_h], radius=prad, fill=p_bg)
         draw.text((px0 + (pbox_w - pw) // 2 - pb[0], py0 + ppad_y - pb[1]), clean_part, font=p_font, fill=p_fg)
+
+    if frame_key:
+        # Reuse the static overlay stream so the border sits between video and text.
+        frame = canvas_library.load_image(frame_key, cw, ch, frame=True)
+        img = Image.alpha_composite(frame, img)
 
     out_path = Path(out_png)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -411,53 +452,91 @@ def _parse_srt_to_cues(srt_path: str | Path) -> list[dict[str, Any]]:
     return cues
 
 
-def build_karaoke_ass(
-    cues: list[dict[str, Any]],
-    frame_cfg: dict[str, Any],
-    out_ass: str | Path,
-    clip_start: float = 0.0,
-    clip_end: float | None = None,
-) -> str | None:
-    """Generate CapCut-style word-pop Karaoke `.ass` subtitle file (exact BGR hex colors)."""
-    if not bool(frame_cfg.get("sub_enabled", True)) or not cues:
-        return None
+def review_karaoke_cues(srt_path, whisper, segments, speed):
+    """Keep the narrated script, using Whisper only for timing on the final MP4 clock."""
+    if (not srt_path or not whisper or not segments or speed <= 0 or
+            any(seg.get('kind') != 'beat' or seg.get('has_embedded_audio') for seg in segments)):
+        return whisper
+    script = _parse_srt_to_cues(srt_path)
+    if not script:
+        return whisper
+    from review_engine.action_story_voice import _align_beat, _audio_words
 
-    cw = int(frame_cfg.get("canvas_width") or 1080)
-    ch = int(frame_cfg.get("canvas_height") or 1920)
-    font_name = str(frame_cfg.get("sub_font") or "Arial Black").strip()
-    font_size = max(24, min(160, int(frame_cfg.get("sub_font_size") or 88)))
-    # Chuẩn 1:1 WYSIWYG giữa Qt QFont.setPixelSize(px) và libass Windows GDI cell height (tmHeight ≈ 1.42 × pixel size)
-    ass_font_size = max(32, int(round(font_size * 1.42)))
-    words_per_line = max(1, min(6, int(frame_cfg.get("sub_words_per_line") or 2)))
-    text_bgr = _hex_to_ass_bgr(str(frame_cfg.get("sub_text_color") or "#FFFFFF"))
-    active_bgr = _hex_to_ass_bgr(str(frame_cfg.get("sub_active_color") or "#FFE600"))
-    outline_bgr = _hex_to_ass_bgr(str(frame_cfg.get("sub_outline_color") or "#000000"))
-    outline_w = max(0, min(14, int(frame_cfg.get("sub_outline_width") or 4)))
-    ass_outline_w = round(outline_w * 1.35, 1)
-    shadow_d = 4 if bool(frame_cfg.get("sub_shadow", True)) else 0
-    sub_y_pct = max(10.0, min(94.0, float(frame_cfg.get("sub_y_pct") or 76.0)))
-    pop_scale = max(100, min(145, int(frame_cfg.get("sub_pop_scale_pct") or 118)))
+    # The SRT subdivides each beat by character count. Align whole beats so those
+    # approximate sentence boundaries cannot steal words from the next line.
+    spoken = list(_audio_words(whisper))
+    result = []
+    cursor, index = 0., 0
+    for number, seg in enumerate(segments, 1):
+        cancel_manager.check_cancelled()
+        cursor += float(seg['duration_sec']) / speed
+        first = index
+        while index < len(script) and (script[index]['start'] + script[index]['end']) / 2 < cursor:
+            index += 1
+        rows = script[first:index]
+        if not rows:
+            continue
+        beat = dict(beat_id=number, narration=' '.join(row['text'] for row in rows),
+                    timeline_start=rows[0]['start'], timeline_end=rows[-1]['end'])
+        try:
+            cue = _align_beat(beat, spoken, 1.)
+        except ValueError:
+            result.extend(rows)
+            continue
+        # Two script words may share a single ASR token. The renderer discards
+        # zero-length words, so retain the SRT timing for that beat instead.
+        if any(w['end'] - w['start'] < .02 for w in cue['words']):
+            result.extend(rows)
+        else:
+            result.append(cue)
+    result.extend(script[index:])
+    return result
 
-    # Alignment=2 (bottom-center) with MarginV mapped directly from `sub_y_pct` (center-baseline aligned with preview)
-    margin_v = max(20, int(round(ch * (1.0 - sub_y_pct / 100.0) - font_size * 0.42)))
 
-    header = (
-        "[Script Info]\n"
-        "ScriptType: v4.00+\n"
-        f"PlayResX: {cw}\n"
-        f"PlayResY: {ch}\n"
-        "WrapStyle: 0\n"
-        "ScaledBorderAndShadow: yes\n\n"
-        "[V4+ Styles]\n"
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
-        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{font_name},{ass_font_size},{text_bgr},{active_bgr},{outline_bgr},&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,{ass_outline_w},{shadow_d},2,48,48,{margin_v},1\n\n"
-        "[Events]\n"
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-    )
+def _cue_word_times(cue: dict[str, Any]) -> list[tuple[float, float, str]]:
+    """Read Whisper/CapCut offsets (ms) or editor timestamps (seconds) without mutating the draft."""
+    start, end = float(cue['start']), float(cue['end'])
+    if end <= start or not (math.isfinite(start) and math.isfinite(end)):
+        return []
+    words = cue.get('words') or cue.get('frag_words')
+    timed = []
+    try:
+        if isinstance(words, dict):
+            rows = zip(words['start_time'], words['end_time'], words['text'], strict=True)
+            raw = ((start + float(a) / 1000, start + float(b) / 1000, t) for a, b, t in rows)
+        elif isinstance(words, list):
+            raw = ((float(w['start']), float(w['end']), w.get('word') or w.get('text'))
+                   if 'start' in w else (start + float(w['start_time']) / 1000,
+                                         start + float(w['end_time']) / 1000, w.get('text')) for w in words)
+        else:
+            raw = ()
+        for a, b, text in raw:
+            text = str(text or '').strip()
+            if not text:
+                continue
+            if not (math.isfinite(a) and math.isfinite(b)):
+                raise ValueError('Invalid word timing')
+            a, b = max(start, a), min(end, b)
+            if b > a:
+                timed.append((a, b, text))
+    except (TypeError, AttributeError, KeyError, ValueError, OverflowError):
+        timed.clear()
+    if timed:
+        return timed
+    # Allocate once across the entire SRT cue, before any part boundary or speed change.
+    tokens = str(cue.get('text') or '').split()
+    step = (end - start) / max(1, len(tokens))
+    return [(start + i * step, start + (i + 1) * step, token) for i, token in enumerate(tokens)]
 
+
+def _fmt_review_ass_time(sec: float) -> str:
+    seconds, cs = divmod(round(max(0.0, float(sec)) * 100), 100)
+    minutes, s = divmod(seconds, 60)
+    h, m = divmod(minutes, 60)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _legacy_karaoke_groups(cues, words_per_line, clip_start, clip_end):
     # Flatten into word-timed tokens inside `[clip_start, clip_end]`
     word_tokens: list[tuple[float, float, str]] = []
     for c in cues:
@@ -492,15 +571,193 @@ def build_karaoke_ass(
                 ws = (rs + idx * step) - clip_start
                 we = (rs + (idx + 1) * step) - clip_start
                 word_tokens.append((max(0.0, ws), max(ws + 0.04, we), wt))
+    return [word_tokens[i:i + words_per_line] for i in range(0, len(word_tokens), words_per_line)]
 
-    if not word_tokens:
+
+def _review_karaoke_groups(cues, words_per_line, clip_start, clip_end, speed):
+    # Clip in source seconds. Convert to playback time exactly once, relative to each part.
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError('Invalid subtitle playback speed')
+    limit = clip_end if clip_end is not None else math.inf
+    groups: list[list[tuple[float, float, str]]] = []
+    for c in cues:
+        if float(c.get('end') or 0) <= clip_start or float(c.get('start') or 0) >= limit:
+            continue
+        group = []
+        for a, b, text in _cue_word_times(c):
+            ws = (max(a, clip_start) - clip_start) / speed
+            we = (min(b, limit) - clip_start) / speed
+            if we <= ws or _fmt_review_ass_time(ws) == _fmt_review_ass_time(we):
+                continue
+            if not group or len(group) >= words_per_line or ws - group[-1][1] >= 0.35:
+                group = []
+                groups.append(group)
+            group.append((ws, we, text))
+    return groups
+
+
+def _capcut_word_animation_events(groups, frame_cfg, shadows, fmt, limit=math.inf):
+    """Animate independently anchored words using the imported caption profile."""
+    cw = int(frame_cfg.get("canvas_width") or 1080)
+    ch = int(frame_cfg.get("canvas_height") or 1920)
+    size = max(24, min(160, int(frame_cfg.get("sub_font_size") or 88)))
+    family = str(frame_cfg.get("sub_font") or "Arial Black")
+    filenames = {"Arial Black": "ariblk.ttf", "Impact": "impact.ttf",
+                 "Segoe UI Black": "seguibl.ttf", "Tahoma": "tahomabd.ttf",
+                 "Montserrat": "Montserrat-Bold.otf", "Verdana": "verdanab.ttf"}
+    filename = filenames.get(family, family)
+    roots = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts", _BUNDLED_FONT_DIR,
+             Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Windows/Fonts"]
+    path = capcut_text_styles.font_path(frame_cfg) or next((root / filename for root in roots if (root / filename).is_file()), Path(filename))
+    try:
+        font = ImageFont.truetype(str(path), size)
+    except OSError:
+        font = _pick_multinational_font(" ".join(w[2] for g in groups for w in g), "US", size)
+
+    y = ch * max(10.0, min(94.0, float(frame_cfg.get("sub_y_pct") or 76.0))) / 100
+    pop_scale = capcut_text_animations.peak_scale(frame_cfg)
+    active_color = _hex_to_ass_bgr(str(frame_cfg.get("sub_active_color") or "#1FFFDB"))
+    resting_color = _hex_to_ass_bgr(str(frame_cfg.get("sub_text_color") or "#FFFFFF"))
+    layers = [{"name": f"CCShadow{i}", **s} for i, s in enumerate(shadows)]
+    layers.append({"name": "Default", "dx": 0, "dy": 0, "alpha": 1.0})
+    events = []
+    for group in groups:
+        words = [w[2].replace("{", "").replace("}", "").replace("\\", "") for w in group]
+        if frame_cfg.get("sub_uppercase", False):
+            words = [word.upper() for word in words]
+        widths = [font.getlength(word) for word in words]
+        safe_width = cw - 96 - 2 * float(frame_cfg.get("sub_outline_width", 4)) * 1.35 * pop_scale
+        centers, fit = capcut_text_animations.word_layout(widths, font.getlength(" "), safe_width, pop_scale)
+        end = min(limit, max(w[1] for w in group))
+        for (start, word_end, _), word, center in zip(group, words, centers):
+            visible_start = max(0.0, start)
+            visible_end = min(end, word_end)
+            duration = max(0.001, word_end - start)
+            visible_duration = max(0.0, visible_end - visible_start)
+            duration_ms = max(1, round(visible_duration * 1000))
+            samples = max(1, min(60, math.ceil(visible_duration * 30)))
+            initial_scale, initial_opacity = capcut_text_animations.word_transform(frame_cfg, (visible_start - start) / duration)
+            for layer, style in enumerate(layers):
+                name = style["name"]
+                active = _hex_to_ass_bgr(style["color"]) if "color" in style else active_color
+                resting = _hex_to_ass_bgr(style["color"]) if "color" in style else resting_color
+                position = f"\\an5\\q2\\pos({cw / 2 + center + style['dx']:.2f},{y + style['dy']:.2f})"
+                if style.get("blur", 0):
+                    position += f"\\blur{style['blur']:.3f}"
+                initial_alpha = round(255 * (1 - initial_opacity * style["alpha"]))
+                transform = f"\\c{active}\\alpha&H{initial_alpha:02X}&\\fscx{initial_scale * fit * 100:.3f}\\fscy{initial_scale * fit * 100:.3f}"
+                for sample in range(1, samples + 1):
+                    progress = (visible_start - start + visible_duration * sample / samples) / duration
+                    scale, opacity = capcut_text_animations.word_transform(frame_cfg, progress)
+                    a = round(255 * (1 - opacity * style["alpha"]))
+                    t0 = round(duration_ms * (sample - 1) / samples)
+                    t1 = round(duration_ms * sample / samples)
+                    transform += (f"\\t({t0},{t1},\\fscx{scale * fit * 100:.3f}"
+                                  f"\\fscy{scale * fit * 100:.3f}\\alpha&H{a:02X}&)")
+                if round(visible_start * 100) < round(visible_end * 100):
+                    events.append(f"Dialogue: {layer},{fmt(visible_start)},{fmt(visible_end)},{name},,0,0,0,,{{{position}{transform}}}{word}")
+                hold_start = max(0.0, word_end)
+                if round(hold_start * 100) < round(end * 100):
+                    alpha = round(255 * (1 - style["alpha"]))
+                    hold = f"\\c{resting}\\alpha&H{alpha:02X}&\\fscx{fit * 100:.3f}\\fscy{fit * 100:.3f}"
+                    events.append(f"Dialogue: {layer},{fmt(hold_start)},{fmt(end)},{name},,0,0,0,,{{{position}{hold}}}{word}")
+    return events
+
+
+def build_karaoke_ass(
+    cues: list[dict[str, Any]],
+    frame_cfg: dict[str, Any],
+    out_ass: str | Path,
+    clip_start: float = 0.0,
+    clip_end: float | None = None,
+    speed: float = 1.0,
+) -> str | None:
+    """Generate CapCut-style word-pop Karaoke `.ass` subtitle file (exact BGR hex colors)."""
+    if not bool(frame_cfg.get("sub_enabled", True)) or not cues:
         return None
 
-    # Group into chunks of `words_per_line` and emit per-word highlight events (only shrink if genuinely wider than canvas!)
+    cw = int(frame_cfg.get("canvas_width") or 1080)
+    ch = int(frame_cfg.get("canvas_height") or 1920)
+    font_name = str(frame_cfg.get("sub_font") or "Arial Black").strip()
+    font_size = max(24, min(160, int(frame_cfg.get("sub_font_size") or 88)))
+    # Chuẩn 1:1 WYSIWYG giữa Qt QFont.setPixelSize(px) và libass Windows GDI cell height (tmHeight ≈ 1.42 × pixel size)
+    ass_font_size = max(32, int(round(font_size * 1.42)))
+    imported_font = capcut_text_styles.font_path(frame_cfg)
+    bold = -1
+    if imported_font is not None:
+        ass_font_size = sum(ImageFont.truetype(str(imported_font), font_size).getmetrics())
+        bold = 0
+    words_per_line = max(1, min(6, int(frame_cfg.get("sub_words_per_line") or 2)))
+    text_bgr = _hex_to_ass_bgr(str(frame_cfg.get("sub_text_color") or "#FFFFFF"))
+    active_bgr = _hex_to_ass_bgr(str(frame_cfg.get("sub_active_color") or "#FFE600"))
+    outline_bgr = _hex_to_ass_bgr(str(frame_cfg.get("sub_outline_color") or "#000000"))
+    outline_value = frame_cfg.get("sub_outline_width", 4)
+    outline_w = max(0, min(24, int(4 if outline_value is None else outline_value)))
+    ass_outline_w = round(outline_w * 1.35, 1)
+    imported_style = capcut_text_styles.get_style(str(frame_cfg.get("sub_capcut_style") or ""))
+    shadows = capcut_text_styles.shadow_layers(frame_cfg)
+    shadow_d = 4 if bool(frame_cfg.get("sub_shadow", True)) and imported_style is None else 0
+    sub_y_pct = max(10.0, min(94.0, float(frame_cfg.get("sub_y_pct") or 76.0)))
+    pop_scale = max(100, min(145, int(frame_cfg.get("sub_pop_scale_pct") or 118)))
+
+    # Alignment=2 (bottom-center) with MarginV mapped directly from `sub_y_pct` (center-baseline aligned with preview)
+    margin_v = max(20, int(round(ch * (1.0 - sub_y_pct / 100.0) - font_size * 0.42)))
+    shadow_styles = []
+    for index, shadow in enumerate(shadows):
+        alpha = f"{round(255 * (1 - shadow['alpha'])):02X}"
+        color = _hex_to_ass_bgr(shadow["color"], alpha)
+        shadow_styles.append(
+            f"Style: CCShadow{index},{font_name},{ass_font_size},{color},{color},{color},{color},"
+            f"{bold},0,0,0,100,100,0,0,1,{shadow.get('outline', 0):.3f},0,2,48,48,{margin_v},1\n"
+        )
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {cw}\n"
+        f"PlayResY: {ch}\n"
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{ass_font_size},{text_bgr},{active_bgr},{outline_bgr},&H80000000,"
+        f"{bold},0,0,0,100,100,0,0,1,{ass_outline_w},{shadow_d},2,48,48,{margin_v},1\n"
+        f"{''.join(shadow_styles)}\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    animation = capcut_text_animations.get_animation(str(frame_cfg.get("sub_capcut_animation") or ""))
+    if animation is not None:
+        words_per_line = animation.get("words_per_page") or words_per_line
+        groups = _review_karaoke_groups(cues, words_per_line, 0, None, speed)
+        offset = clip_start / speed
+        limit = clip_end / speed if clip_end is not None else math.inf
+        groups = [[(a - offset, b - offset, word) for a, b, word in group]
+                  for group in groups if group[-1][1] > offset and group[0][0] < limit]
+        fmt = _fmt_review_ass_time
+    elif analysis_enabled('review'):
+        groups = _review_karaoke_groups(cues, words_per_line, clip_start, clip_end, speed)
+        fmt = _fmt_review_ass_time
+    else:
+        groups = _legacy_karaoke_groups(cues, words_per_line, clip_start, clip_end)
+        fmt = _fmt_ass_time
+    if not groups:
+        return None
+
+    if animation is not None:
+        limit = (clip_end - clip_start) / speed if clip_end is not None else math.inf
+        events = _capcut_word_animation_events(groups, frame_cfg, shadows, fmt, limit)
+        path = Path(out_ass)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+        return str(path)
+
     safe_line_w = max(360.0, float(cw - 96))
     ev_lines: list[str] = []
-    for i in range(0, len(word_tokens), words_per_line):
-        grp = word_tokens[i : i + words_per_line]
+    for grp in groups:
         full_str = " ".join(w[2] for w in grp)
         est_px = len(full_str) * float(font_size) * 0.56
         base_scale = min(100, max(68, int(round((safe_line_w / max(1.0, est_px)) * 100.0))))
@@ -509,6 +766,8 @@ def build_karaoke_ass(
         for active_idx, (ws, we, _) in enumerate(grp):
             parts_txt: list[str] = []
             for j, (_, _, wt) in enumerate(grp):
+                if frame_cfg.get("sub_uppercase", False):
+                    wt = wt.upper()
                 safe_w = wt.replace("{", "").replace("}", "").replace("\\", "")
                 if j == active_idx:
                     if eff_pop > base_scale + 2:
@@ -519,9 +778,15 @@ def build_karaoke_ass(
                         parts_txt.append(f"{{\\c{active_bgr}{scale_prefix}}}{safe_w}{{\\r{scale_prefix}}}")
                 else:
                     parts_txt.append(f"{{{scale_prefix}}}{safe_w}" if scale_prefix else safe_w)
-            ev_lines.append(
-                f"Dialogue: 0,{_fmt_ass_time(ws)},{_fmt_ass_time(we)},Default,,0,0,0,,{' '.join(parts_txt)}"
-            )
+            line_text = ' '.join(parts_txt)
+            for index, shadow in enumerate(shadows):
+                name = f"CCShadow{index}"
+                shadow_text = line_text.replace("\\c" + active_bgr, "\\c" + _hex_to_ass_bgr(shadow["color"]))
+                shadow_text = shadow_text.replace("\\r", "\\r" + name)
+                blur = f"\\blur{shadow['blur']:.3f}" if shadow.get("blur", 0) else ""
+                position = f"{{\\pos({cw / 2 + shadow['dx']:.2f},{ch - margin_v + shadow['dy']:.2f}){blur}}}"
+                ev_lines.append(f"Dialogue: {index},{fmt(ws)},{fmt(we)},{name},,0,0,0,,{position}{shadow_text}")
+            ev_lines.append(f"Dialogue: {len(shadows)},{fmt(ws)},{fmt(we)},Default,,0,0,0,,{line_text}")
 
     out_path = Path(out_ass)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -668,9 +933,33 @@ def _exec_cancelable_ffmpeg(cmd: list[str], timeout_sec: int) -> tuple[int, str]
         return int(proc.returncode or 0), (err_s or out_s or "")
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.communicate()
         raise
     finally:
         cancel_manager.unregister_proc(proc)
+
+
+def _try_cuda_part(cmd: list[str], size: tuple[int, int], duration: float, index: int) -> bool:
+    """Keep a failed or cancelled CUDA attempt out of the uploader's *.mp4 scan."""
+    target = Path(cmd[-1])
+    with TemporaryDirectory(dir=target.parent, prefix=".cuda_") as folder:
+        staged = Path(folder) / "part.mp4"
+        try:
+            rc, error = _exec_cancelable_ffmpeg([*cmd[:-1], str(staged)], timeout_sec=900)
+        except subprocess.TimeoutExpired:
+            rc, error = -1, "Quá thời gian render CUDA"
+        cancel_manager.check_cancelled()
+        if rc == 0 and staged.is_file() and staged.stat().st_size >= 10_000:
+            # Container duration can mask truncated video when the audio is intact.
+            w, h, seconds = _probe_video_info(staged, video_only=True)
+            if (w, h) == size and abs(seconds - duration) <= 0.25:
+                cancel_manager.check_cancelled()
+                staged.replace(target)
+                return True
+            error = f"Video {w}x{h}, {seconds:.2f}s, dự kiến {size[0]}x{size[1]}, {duration:.2f}s"
+        logger.warning("[Băm Nhanh] Part %d bỏ tăng tốc CUDA, thử lại bằng NVENC thường. %s",
+                       index, error.strip()[-350:] or "Thiếu file video hợp lệ.")
+        return False
 
 
 def _run_ffmpeg_with_fallback(cmd_gpu: list[str], cmd_cpu: list[str], label: str) -> None:
@@ -753,34 +1042,78 @@ def compute_split_ranges(
     return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] - cuts[i] >= 1.0]
 
 
-def _find_nearest_silence_cut(src_path: str | Path, target_t: float, window_sec: float = 4.0) -> float:
-    """Use fast ffmpeg silencedetect in `[target_t - window, target_t + window]` to snap cut into a natural pause (~0.25s)."""
-    t_lo = max(0.0, target_t - window_sec)
-    span = window_sec * 2.0
+def _find_nearest_silence_cut(
+    src_path: str | Path,
+    target_t: float,
+    window_sec: float = 4.0,
+    *,
+    min_cut_sec: float | None = None,
+    max_cut_sec: float | None = None,
+    cues: list[dict[str, Any]] | None = None,
+) -> float:
+    """Find a local audio pause, favoring sentence endings within the permitted cut range."""
+    t_lo = max(0.0, target_t - window_sec, min_cut_sec or 0.0)
+    t_hi = min(target_t + window_sec, max_cut_sec if max_cut_sec is not None else float("inf"))
+    fallback = min(max(target_t, t_lo), t_hi)
+    span = t_hi - t_lo
+    if span <= 0:
+        return fallback
+
+    sentence_ends: list[float] = []
+    ordered_cues = sorted(cues or [], key=lambda cue: float(cue.get("start") or 0.0))
+    for index, cue in enumerate(ordered_cues):
+        end = float(cue.get("end") or 0.0)
+        following = ordered_cues[index + 1] if index + 1 < len(ordered_cues) else None
+        gap = max(0.0, float(following.get("start") or 0.0) - end) if following else 0.0
+        text = str(cue.get("text") or "").strip()
+        if re.search(r"[.!?…。！？][\"'”’)}\]]*$", text) or gap >= 0.3:
+            boundary = end + min(gap, 0.6) * 0.5
+            if t_lo <= boundary <= t_hi:
+                sentence_ends.append(boundary)
+
+    cancel_manager.check_cancelled()
+    silence_spans: list[tuple[float, float]] = []
     try:
         res = subprocess.run(
             [
                 "ffmpeg", "-hide_banner", "-nostats",
                 "-ss", f"{t_lo:.3f}", "-t", f"{span:.3f}",
                 "-i", str(src_path),
-                "-vn", "-af", "silencedetect=noise=-32dB:d=0.22",
+                "-vn", "-af", "aresample=8000,silencedetect=noise=-32dB:d=0.22",
                 "-f", "null", "-",
             ],
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
             creationflags=CREATE_NO_WINDOW, timeout=12,
         )
-        txt = res.stderr or ""
-        starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", txt)]
-        ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", txt)]
-        mids: list[float] = []
-        for i, s_rel in enumerate(starts):
-            e_rel = ends[i] if i < len(ends) else (s_rel + 0.25)
-            mids.append(t_lo + (s_rel + e_rel) * 0.5)
-        if mids:
-            return min(mids, key=lambda x: abs(x - target_t))
+        if res.returncode == 0:
+            active_start = None
+            for event, value in re.findall(r"silence_(start|end):\s*([0-9.]+)", res.stderr or ""):
+                timestamp = min(t_hi, max(t_lo, t_lo + float(value)))
+                if event == "start":
+                    active_start = timestamp
+                elif active_start is not None:
+                    if timestamp > active_start:
+                        silence_spans.append((active_start, timestamp))
+                    active_start = None
+            if active_start is not None and active_start < t_hi:
+                silence_spans.append((active_start, t_hi))
     except Exception:
         pass
-    return target_t
+    cancel_manager.check_cancelled()
+    candidates: list[tuple[float, float]] = []
+    for start, end in silence_spans:
+        midpoint = (start + end) * 0.5
+        # Long quiet regions can contain the balanced target itself.
+        cut = target_t if start + 0.05 <= target_t <= end - 0.05 else midpoint
+        score = abs(cut - target_t) / max(window_sec, 0.001)
+        if any(start - 0.3 <= boundary <= end + 0.3 for boundary in sentence_ends):
+            score -= 0.2
+        candidates.append((score, cut))
+    if candidates:
+        return min(candidates)[1]
+    if sentence_ends:
+        return min(sentence_ends, key=lambda value: abs(value - target_t))
+    return fallback
 
 
 def compute_fast_chop_ranges(
@@ -791,19 +1124,22 @@ def compute_fast_chop_ranges(
     src_path: str | Path = "",
     speed: float = 1.0,
     min_part_sec: float = MIN_BKT_PART_SEC,
+    cues: list[dict[str, Any]] | None = None,
 ) -> list[tuple[float, float]]:
-    """Compute clean `[t0, t1]` Part ranges for Fast Chop (0-AI mode) with strict BKT >= 70s/Part floor after speed."""
+    """Keep cuts near equal-duration targets and fit local pauses above the output-duration floor."""
     if total_dur <= 1.0:
         return [(0.0, max(0.5, total_dur))]
     eff_speed = max(0.5, min(2.0, float(speed or 1.0)))
-    floor_out = max(61.0, float(min_part_sec or MIN_BKT_PART_SEC))
+    # A small frame margin keeps multipart outputs strictly above 70s after rounding.
+    floor_out = max(61.0, float(min_part_sec or MIN_BKT_PART_SEC)) + 0.1
     floor_raw = floor_out * eff_speed
 
     ts = max(0.0, float(trim_start_sec or 0.0))
     te = max(0.0, float(trim_end_sec or 0.0))
-    # Không cắt đầu/đuôi lố làm video rớt dưới 1p05s nếu video gốc vốn đủ dài
-    if total_dur >= 63.0 * eff_speed and (total_dur - ts - te) < 63.0 * eff_speed:
-        spare = max(0.0, total_dur - 63.0 * eff_speed)
+    # Preserve a usable single Part when the requested trims would make it too short.
+    minimum_body = min(total_dur, floor_raw)
+    if total_dur >= 63.0 * eff_speed and (total_dur - ts - te) < minimum_body:
+        spare = max(0.0, total_dur - minimum_body)
         scale = spare / max(0.1, ts + te)
         ts *= scale
         te *= scale
@@ -813,10 +1149,10 @@ def compute_fast_chop_ranges(
         ts *= scale
         te *= scale
     body_start = ts
-    body_end = max(body_start + 5.0, total_dur - te)
+    body_end = min(total_dur, max(body_start + 0.5, total_dur - te))
     body_dur = body_end - body_start
     out_body_dur = body_dur / eff_speed
-    max_by_dur = max(1, int(out_body_dur // floor_out))
+    max_by_dur = max(1, math.floor(out_body_dur / floor_out + 1e-9))
 
     req_n = int(split_parts or 0)
     if req_n <= 0:
@@ -837,14 +1173,19 @@ def compute_fast_chop_ranges(
         return [(round(body_start, 3), round(body_end, 3))]
 
     step = body_dur / n_parts
+    # Each target stays anchored to the original equal grid, avoiding accumulated drift.
+    window = min(30.0 * eff_speed, step * 0.15)
     cuts = [body_start]
     for i in range(1, n_parts):
         ideal = body_start + step * i
         rem_parts = n_parts - i
-        min_here = cuts[-1] + floor_raw
-        max_here = body_end - rem_parts * floor_raw
+        min_here = max(cuts[-1] + floor_raw, ideal - window)
+        max_here = min(body_end - rem_parts * floor_raw, ideal + window)
         if src_path and os.path.isfile(str(src_path)) and max_here >= min_here:
-            snapped = _find_nearest_silence_cut(src_path, ideal, window_sec=min(4.0, step * 0.25))
+            snapped = _find_nearest_silence_cut(
+                src_path, ideal, window_sec=window,
+                min_cut_sec=min_here, max_cut_sec=max_here, cues=cues,
+            )
             if min_here <= snapped <= max_here:
                 cuts.append(snapped)
                 continue
@@ -854,23 +1195,34 @@ def compute_fast_chop_ranges(
 
 
 def _sanitize_mp4_filename(title: str, hashtags: str, part_idx: int, total_parts: int) -> str:
-    """Đặt tên file MP4 chuẩn Review V1 + AutoTT (video_renderer.py:560, 633): tự lọc bỏ 'Part N' cũ trong tiêu đề trước khi gắn `- Part idx`."""
-    t = re.sub(r'[\\/:*?"<>|\r\n]+', " ", str(title or "")).strip()
-    if total_parts > 1:
-        t = re.sub(r"(?i)\bpart\s*\d+\b", "", t).strip(" -|—")
+    """Keep complete hashtag tokens and the Part suffix within the filename budget."""
+    t = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', " ", str(title or "")).strip()
     t = re.sub(r"\s+", " ", t).strip(" .")
     h_raw = str(hashtags or "").strip()
     if h_raw.startswith("[") and h_raw.endswith("]"):
         found = re.findall(r"#[^\s'\",\]\[]+", h_raw)
         h_raw = " ".join(found)
-    h = re.sub(r'[\\/:*?"<>|\r\n]+', " ", h_raw).strip()
+    h = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', " ", h_raw).strip()
     h = re.sub(r"\s+", " ", h)
     p_tag = f" - Part {part_idx}" if total_parts > 1 else ""
-    base = f"{t}{p_tag}" if t else (f"Part {part_idx}" if total_parts > 1 else "Video_Final")
-    if h and len(base) + 1 + len(h) <= 155:
-        full = f"{base} {h}"
-    else:
-        full = base[:155].strip(" .")
+    min_title_units = len(t[0].encode("utf-16-le")) // 2 if t else 0
+    if not t:
+        t = f"Part {part_idx}" if total_parts > 1 else "Video_Final"
+        p_tag = ""
+        min_title_units = len(t)
+    # Windows measures filenames in UTF-16 units. Reserve the title and Part
+    # before fitting whole tags, then use the remaining space for the title.
+    tag_budget = 155 - len(p_tag) - min_title_units
+    kept_tags = []
+    for tag in h.split():
+        tag_units = len(tag.encode("utf-16-le")) // 2
+        if tag_units + 1 <= tag_budget:
+            kept_tags.append(tag)
+            tag_budget -= tag_units + 1
+    tag_suffix = " " + " ".join(kept_tags) if kept_tags else ""
+    title_budget = 155 - len(p_tag) - len(tag_suffix.encode("utf-16-le")) // 2
+    short_title = t.encode("utf-16-le")[:title_budget * 2].decode("utf-16-le", errors="ignore").rstrip(" .")
+    full = f"{short_title}{p_tag}{tag_suffix}"
     return f"{full}.mp4"
 
 
@@ -943,6 +1295,70 @@ def _compute_video_layout(
     }
 
 
+@dataclass
+class FrameAssets:
+    """Static frame files for one job. Titles are generated lazily unless explicitly warmed up."""
+
+    frame_cfg: dict[str, Any]
+    tmp_dir: Path
+    bg_mode: str
+    lut_path: str
+    bg_png: str
+    _title_key: tuple[str, int] | None = field(default=None, init=False)
+    _titles: dict[int, str | None] = field(default_factory=dict, init=False)
+
+    def matches(self, frame_cfg: dict[str, Any]) -> bool:
+        return self.frame_cfg == frame_cfg and all(
+            not path or os.path.isfile(path) for path in (self.lut_path, self.bg_png)
+        )
+
+    def prepare_title(self, title_text: str, total_parts: int) -> None:
+        """Prepare title PNGs while Fast Chop downloads the original video."""
+        for index in range(1, total_parts + 1):
+            cancel_manager.check_cancelled()
+            self.title_for_part(title_text, total_parts, index)
+
+    def title_for_part(self, title_text: str, total_parts: int, index: int) -> str | None:
+        # Metadata can change on a retry, or a short source can collapse to a single Part.
+        key = (title_text, total_parts)
+        if key != self._title_key:
+            self._titles.clear()
+            self._title_key = key
+
+        cfg = self.frame_cfg
+        numbered = total_parts > 1 and cfg.get("show_part_badge", True)
+        slot = index if numbered else 0
+        if slot in self._titles:
+            cached = self._titles[slot]
+            if not cached or os.path.isfile(cached):
+                return cached
+
+        label = format_part_badge(cfg.get("part_badge_fmt") or "Part ", index) if numbered else ""
+        combined = str(cfg.get("part_layout_mode") or "combined").strip().lower() == "combined"
+        filename = f"v2_title_p{index}.png" if numbered else "v2_title.png"
+        path = render_title_overlay_png(
+            title_text, cfg, self.tmp_dir / filename, source_title=True,
+            part_label="" if combined else label, combined_part_label=label if combined else "",
+        )
+        self._titles[slot] = path
+        return path
+
+
+def prepare_frame_assets(frame_cfg: dict[str, Any], tmp_dir: Path) -> FrameAssets:
+    """Build the original canvas and grading files independently of source video I/O."""
+    cfg = deepcopy(frame_cfg)
+    tmp_dir = Path(tmp_dir).resolve()
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    bg_mode = str(cfg.get("bg_mode") or "blur").strip().lower()
+    lut_path = ""
+    if color_grading.has_active_grading(cfg):
+        lut_path = color_grading.export_3d_lut_cube(cfg, tmp_dir / "v2_grade.cube", size=33)
+    bg_png = ""
+    if bg_mode in ("style", "image"):
+        bg_png = canvas_backgrounds.export_canvas_bg_png(cfg, tmp_dir / "v2_canvas_bg.png")
+    return FrameAssets(cfg, tmp_dir, bg_mode, lut_path, bg_png)
+
+
 def render_v2_final_parts(
     source_mp4: str | Path,
     output_dir: str | Path,
@@ -960,6 +1376,10 @@ def render_v2_final_parts(
     speed: float = 1.0,
     mirror: bool = False,
     volume_pct: float = 100.0,
+    action_manifest: dict[str, Any] | None = None,
+    action_expected_sec: float | None = None,
+    action_visual_check: Any = None,
+    prepared_assets: FrameAssets | None = None,
 ) -> dict[str, Any]:
     """Render source master MP4 into TikTok-ready framed/graded/subtitled MP4 parts via GPU NVENC.
 
@@ -982,7 +1402,10 @@ def render_v2_final_parts(
     ch = int(frame_cfg.get("canvas_height") or 1920)
     # Xuất gọn 1080p30: canvas 1440×1920 (3:4) → 1080×1440; 4K → 1080p. Overlay vẫn vẽ ở canvas gốc.
     out_w, out_h = _compute_output_size(cw, ch, frame_cfg)
-    bg_mode = str(frame_cfg.get("bg_mode") or "blur").strip().lower()
+    assets = prepared_assets
+    if assets is None or not assets.matches(frame_cfg):
+        assets = prepare_frame_assets(frame_cfg, tmp_dir)
+    bg_mode, bg_png, lut_path = assets.bg_mode, assets.bg_png, assets.lut_path
     bg_blur = max(4, min(80, int(frame_cfg.get("bg_blur_strength") or 24)))
     bg_color = str(frame_cfg.get("bg_color") or "#0B0F17").strip().lstrip("#")
     if len(bg_color) != 6:
@@ -1000,29 +1423,28 @@ def render_v2_final_parts(
     fg_w, fg_h = layout["fg_w"], layout["fg_h"]
     ov_x, ov_y = layout["ov_x"], layout["ov_y"]
 
-    # Optional 33x33x33 3D LUT (.cube) for Smart HDR + 8-Color HSL
-    lut_path = ""
-    if color_grading.has_active_grading(frame_cfg):
-        lut_path = color_grading.export_3d_lut_cube(frame_cfg, tmp_dir / "v2_grade.cube", size=33)
-
-    # Optional static Canvas background PNG (`style` or `image`)
-    bg_png = ""
-    if bg_mode in ("style", "image"):
-        bg_png = canvas_backgrounds.export_canvas_bg_png(frame_cfg, tmp_dir / "v2_canvas_bg.png")
-
-    # Optional static Title Pill PNG (re-rendered per part if Part Badge is enabled!)
-    show_part_badge = bool(frame_cfg.get("show_part_badge", True))
-    layout_combined = str(frame_cfg.get("part_layout_mode") or "combined").strip().lower() == "combined"
-    part_fmt = str(frame_cfg.get("part_badge_fmt") or "Part ")
-
     # Load cues for Karaoke `.ass` & smart part splitting (enforcing >= 70.0s/Part AFTER speed!)
     eff_speed = max(0.5, min(2.0, float(speed or 1.0)))
     eff_vol = max(0.1, min(10.0, float(volume_pct or 100.0) / 100.0))
-    need_speed = abs(eff_speed - 1.0) > 0.01
+    review = analysis_enabled('review')
+    need_speed = abs(eff_speed - 1.0) >= 0.00005 if review else abs(eff_speed - 1.0) > 0.01
     need_vol = abs(eff_vol - 1.0) > 0.02
 
-    cues = list(word_cues) if word_cues else (_parse_srt_to_cues(srt_path) if srt_path else [])
-    if custom_ranges:
+    # Ignore even cached words and sidecars from a previous Fast Chop configuration.
+    cues = []
+    fast_chop = CURRENT_MODE.get() == "fast_chop" and action_manifest is None
+    if not fast_chop:
+        if word_cues:
+            cues = list(word_cues)
+        elif srt_path:
+            cues = _parse_srt_to_cues(srt_path)
+    if action_manifest is not None:
+        if speed != 1.0 or mirror or volume_pct != 100.0 or custom_ranges or split_parts:
+            raise ValueError("Bản Action Story AI đã khóa tốc độ, âm lượng và từng Part.")
+        if action_expected_sec is None or action_expected_sec <= 90:
+            raise ValueError("Giọng Action Story AI phải dài hơn 90 giây sau tốc độ.")
+        ranges = [(0.0, total_dur)]
+    elif custom_ranges:
         cand_ranges = list(custom_ranges)
         if len(cand_ranges) > 1 and any(((b - a) / eff_speed) < MIN_BKT_UPLOAD_SEC for a, b in cand_ranges):
             logger.warning("⚠️ [Bảo Vệ BKT] Phát hiện custom_ranges có đoạn < 60.5s → Tự gộp lại theo sàn 70s/Part chuẩn V1!")
@@ -1032,23 +1454,21 @@ def render_v2_final_parts(
     else:
         ranges = compute_split_ranges(total_dur, split_parts, cues=cues, speed=eff_speed)
 
-    multi_part = len(ranges) > 1
-    base_title_parts = _strip_part_suffix(title_text) if multi_part else title_text
-    # Tách rời: Part badge có bật thì không dùng chung PNG tiêu đề (mỗi Part vẽ tiêu đề + badge riêng).
-    # Gộp: Part nằm trong tiêu đề nên tiêu đề luôn vẽ riêng theo từng Part.
-    shared_title_png = None if (show_part_badge or layout_combined) else render_title_overlay_png(
-        base_title_parts, frame_cfg, tmp_dir / "v2_title.png"
-    )
+    total_parts = action_manifest['total_parts'] if action_manifest is not None else len(ranges)
+    first_index = len(action_manifest['parts']) + 1 if action_manifest is not None else 1
 
     enc_name, enc_args = _gpu_encoder_args()
     cpu_args = _libx265_args()
+    # A source crop or a rotation must happen before scaling in source coordinates.
+    use_cuda = fast_chop and enc_name == "hevc_nvenc" and not any((turns, cl, cr, ct, cb))
 
     # 0. Chốt Caption (Title + Hashtag) + manifest.json NGAY TRƯỚC khi render Part 1:
     #    - Uploader AutoTT nhận caption ngay khi Part 1 xong, kể cả khi app bị đứt giữa chừng.
     #    - Giữ lại `uploaded_parts` do luồng upload ghi vào (chống đăng trùng khi chạy tiếp).
     full_caption = f"{str(title_text or '').strip()} {str(hashtags_text or '').strip()}".strip()
     cap_file = out_dir / "caption.txt"
-    cap_file.write_text(full_caption + "\n", encoding="utf-8")
+    if action_manifest is None:
+        cap_file.write_text(full_caption + "\n", encoding="utf-8")
     man_file = out_dir / "manifest.json"
     manifest: dict[str, Any] = {}
     if man_file.is_file():
@@ -1070,9 +1490,10 @@ def render_v2_final_parts(
             "parts": list(manifest.get("parts") or []),
         }
     )
-    tmp_man0 = out_dir / "manifest.render.tmp"
-    tmp_man0.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_man0, man_file)
+    if action_manifest is None:
+        tmp_man0 = out_dir / "manifest.render.tmp"
+        tmp_man0.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_man0, man_file)
 
     logger.info(
         "🎬 [V2 GPU Render] Xuất %d Part (%dx%d%s | BG=%s | LUT=%s | Speed=%.2fx | Mirror=%s | Encoder=%s)...",
@@ -1083,26 +1504,16 @@ def render_v2_final_parts(
         bg_mode, "ON" if lut_path else "OFF", eff_speed, "ON" if mirror else "OFF", enc_name,
     )
 
-    rendered_parts: list[str] = []
-    for p_idx, (t0, t1) in enumerate(ranges, start=1):
+    use_scene = bool(cues and frame_cfg.get("sub_enabled", True) and capcut_text_styles.scene_style(frame_cfg))
+
+    def prepare_part(p_idx: int, t0: float, t1: float, out_dur: float, *, cuda: bool):
         part_dur = max(0.5, t1 - t0)
-        out_dur = part_dur / eff_speed
-        part_name = _sanitize_mp4_filename(title_text, hashtags_text, p_idx, len(ranges))
-        part_mp4 = out_dir / part_name
-        if layout_combined:
-            # Chế độ Gộp: Part nằm cuối hộp tiêu đề (Title - Part N), không vẽ hộp Part riêng.
-            # `show_part_badge` đóng vai trò bật/tắt chữ Part trong tiêu đề.
-            p_lbl = format_part_badge(part_fmt, p_idx) if (show_part_badge and multi_part) else ""
-            t_comb = f"{base_title_parts} - {p_lbl}".strip(" -") if p_lbl else base_title_parts
-            title_png = render_title_overlay_png(t_comb, frame_cfg, tmp_dir / f"v2_title_p{p_idx}.png")
-        elif show_part_badge and multi_part:
-            p_lbl = format_part_badge(part_fmt, p_idx)
-            title_png = render_title_overlay_png(base_title_parts, frame_cfg, tmp_dir / f"v2_title_p{p_idx}.png", part_label=p_lbl)
-        else:
-            title_png = shared_title_png or render_title_overlay_png(base_title_parts, frame_cfg, tmp_dir / f"v2_title_p{p_idx}.png")
-        # Scale cue timestamps when speed != 1.0 so Karaoke subs stay 100% synced
+        part_name = _sanitize_mp4_filename(title_text, hashtags_text, p_idx, total_parts)
+        part_mp4 = (tmp_dir / f'story_check_{p_idx}.mp4' if action_manifest is not None else out_dir / part_name)
+        title_png = assets.title_for_part(title_text, total_parts, p_idx)
+        # Only legacy ASS needs scaled cues. Scene captions use the original timeline.
         part_cues = cues
-        if need_speed and cues:
+        if not use_scene and not review and need_speed and cues:
             scaled_cues = []
             for c in cues:
                 cs = float(c.get("start") or 0.0)
@@ -1119,90 +1530,146 @@ def render_v2_final_parts(
                     ]
                 scaled_cues.append(nc)
             part_cues = scaled_cues
-        part_ass = build_karaoke_ass(part_cues, frame_cfg, tmp_dir / f"part_{p_idx}.ass", clip_start=t0, clip_end=(t0 + out_dur if need_speed else t1))
+        scene_overlay, scene_top = "", 0
+        part_ass = ""
+        if use_scene:
+            from core.capcut_caption_scene import render_overlay
 
-        inputs = ["-ss", f"{t0:.3f}", "-t", f"{part_dur:.3f}", "-i", str(src)]
+            scene_overlay, scene_top = render_overlay(
+                cues, frame_cfg, tmp_dir / f"part_{p_idx}_caption.mov", t0, t1, eff_speed,
+            )
+        elif part_cues and frame_cfg.get("sub_enabled", True):
+            part_ass = build_karaoke_ass(
+                part_cues, frame_cfg, tmp_dir / f"part_{p_idx}.ass", clip_start=t0,
+                clip_end=t0 + out_dur if need_speed and not review else t1,
+                speed=eff_speed if review else 1.0,
+            )
+
+        inputs = []
+        if cuda:
+            inputs += ["-init_hw_device", "cuda=nv:0", "-filter_hw_device", "nv",
+                       "-hwaccel", "cuda", "-hwaccel_device", "nv", "-hwaccel_output_format", "cuda",
+                       "-extra_hw_frames", "8"]
+        inputs += ["-ss", f"{t0:.3f}", "-t", f"{part_dur:.3f}", "-i", str(src)]
+        # Decode static PNGs once. A 30 fps background keeps the video on its own frame grid.
+        image_args = ["-framerate", "30"] if fast_chop else ["-loop", "1", "-t", f"{out_dur:.3f}"]
         next_in = 1
         bg_in_idx = -1
         title_in_idx = -1
+        scene_in_idx = -1
         if bg_png and os.path.isfile(bg_png):
-            inputs += ["-loop", "1", "-t", f"{out_dur:.3f}", "-i", bg_png]
+            inputs += [*image_args, "-i", bg_png]
             bg_in_idx = next_in
             next_in += 1
         if title_png and os.path.isfile(title_png):
-            inputs += ["-loop", "1", "-t", f"{out_dur:.3f}", "-i", title_png]
+            inputs += [*image_args, "-i", title_png]
             title_in_idx = next_in
+            next_in += 1
+        if scene_overlay:
+            inputs += ["-i", scene_overlay]
+            scene_in_idx = next_in
             next_in += 1
 
         fc_parts: list[str] = []
-        v_src_lbl = "0:v"
-        if need_speed or mirror or turns:
-            pre_v: list[str] = []
-            if turns:
-                pre_v.append(("", "transpose=clock", "hflip,vflip", "transpose=cclock")[turns])
-            if mirror:
-                pre_v.append("hflip")
-            if need_speed:
-                pre_v.append(f"setpts=PTS/{eff_speed:.4f}")
-            fc_parts.append(f"[0:v]{','.join(pre_v)}[vsrc]")
-            v_src_lbl = "vsrc"
+        pre_v: list[str] = []
+        if turns:
+            pre_v.append(("", "transpose=clock", "hflip,vflip", "transpose=cclock")[turns])
+        if mirror and not cuda:
+            pre_v.append("hflip")
+        if need_speed:
+            pre_v.append(f"setpts=PTS/{eff_speed:.4f}")
+        # Fill a fractional initial timestamp gap with the first video frame.
+        # Keep later timestamps aligned with audio and subtitle timing.
+        pre_v.append("fps=30:start_time=0")
+        fc_parts.append(f"[0:v]{','.join(pre_v)}[vsrc]")
+        v_src_lbl = "vsrc"
 
-        # 1. Background stream [bg] — Chuẩn 100% AutoTT (video_renderer.py:687-695): downscale 1/6 + boxblur tăng tốc GPU gấp 36x!
+        # 1. Background stream [bg], calibrated with the Studio's live blur.
+        upload = ",format=yuv420p,hwupload" if cuda else ""
         if bg_mode == "blur":
             fc_parts.append(f"[{v_src_lbl}]split=2[blur_src][fg_src]")
             v_src_lbl = "fg_src"
-            bw = max(160, (cw // 6) // 2 * 2)
-            bh = max(160, (ch // 6) // 2 * 2)
-            b_rad = max(2, min(18, int(round(bg_blur / 4.0))))
-            fc_parts.append(
-                f"[blur_src]scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
-                f"crop={bw}:{bh},boxblur={b_rad}:2,scale={cw}:{ch}:flags=bilinear,eq=brightness=-0.07[bg]"
-            )
+            blur = canvas_backgrounds.blur_ffmpeg_filter(cw, ch, bg_blur)
+            if cuda:
+                flip = "hflip," if mirror else ""
+                blur = f"hwdownload,format=nv12,format=yuv420p,{flip}{blur}"
+            fc_parts.append(f"[blur_src]{blur}{upload}[bg]")
         elif bg_in_idx >= 0:
-            fc_parts.append(f"[{bg_in_idx}:v]scale={cw}:{ch}:flags=lanczos,setsar=1[bg]")
+            bg = f"[{bg_in_idx}:v]scale={cw}:{ch}:flags=lanczos,setsar=1"
+            if fast_chop:
+                cache = upload or ",format=yuv420p"
+                bg += f"{cache},loop=loop=-1:size=1:start=0,trim=duration={out_dur:.3f}"
+            fc_parts.append(f"{bg}[bg]")
         else:
             c_hex = "000000" if bg_mode == "black" else bg_color
-            fc_parts.append(f"color=c=0x{c_hex}:s={cw}x{ch}:r=30:d={out_dur:.3f}[bg]")
+            fc_parts.append(f"color=c=0x{c_hex}:s={cw}x{ch}:r=30:d={out_dur:.3f}{upload}[bg]")
 
         # 2. Foreground stream [fg] with Crop -> Scale + setsar=1 (BẮT BUỘC setsar=1 để không bị méo elip đen ở 4 góc!) -> 3D LUT HDR/HSL
-        fg_chain = [f"crop={cropped_w}:{cropped_h}:{crop_x}:{crop_y}", f"scale={fg_w}:{fg_h}:flags=lanczos,setsar=1"]
+        effects = []
+        if cuda and mirror:
+            effects.append("hflip")
         if lut_path:
-            fg_chain.append(f"lut3d='{_ff_escape(lut_path)}'")
+            if cuda:
+                # FFmpeg can vectorize LUT interpolation on planar float RGB.
+                effects.append("format=gbrpf32le")
+            effects.append(f"lut3d='{_ff_escape(lut_path)}'")
         color_enabled = frame_cfg.get("color_enabled", True)
         sharpen = int(frame_cfg.get("cg_sharpen") or 0) if color_enabled else 0
         if sharpen > 0:
             amt = min(1.5, sharpen / 75.0)
-            fg_chain.append(f"unsharp=5:5:{amt:.2f}:5:5:0.0")
+            effects.append(f"unsharp=5:5:{amt:.2f}:5:5:0.0")
         vignette = int(frame_cfg.get("cg_vignette") or 0) if color_enabled else 0
         if vignette > 2:
             ang = 0.05 + (vignette / 100.0) * 0.35
-            fg_chain.append(f"vignette=angle={ang:.3f}")
+            effects.append(f"vignette=angle={ang:.3f}")
         # Pass làm nét riêng của bộ lọc CapCut PC gốc (4K/8K/Sống động... = pass0.frag u_sharpness*intensity)
         try:
             cap_amt = capcut_lut_filters.filter_sharpen_amount(frame_cfg, max_dim=max(cw, ch))
         except Exception:
             cap_amt = 0.0
         if cap_amt > 0.03:
-            fg_chain.append(f"unsharp=5:5:{min(2.2, cap_amt):.2f}:5:5:0.0")
+            effects.append(f"unsharp=5:5:{min(2.2, cap_amt):.2f}:5:5:0.0")
+        if cuda:
+            fg_chain = [f"scale_cuda={fg_w}:{fg_h}:interp_algo=lanczos:format=yuv420p", "setsar=1"]
+            if effects:
+                fg_chain += ["hwdownload", "format=yuv420p", *effects, "format=yuv420p", "hwupload"]
+        else:
+            fg_chain = [f"crop={cropped_w}:{cropped_h}:{crop_x}:{crop_y}",
+                        f"scale={fg_w}:{fg_h}:flags=lanczos", "setsar=1", *effects]
         fc_parts.append(f"[{v_src_lbl}]{','.join(fg_chain)}[fg]")
 
         # 3. Composite [bg] + [fg]
-        fc_parts.append(f"[bg][fg]overlay={ov_x}:{ov_y}:shortest=1[comp0]")
+        # Match the software overlay's 4:2:0 chroma alignment, including negative offsets.
+        overlay = "overlay_cuda" if cuda else "overlay"
+        x, y = (ov_x & ~1, ov_y & ~1) if cuda else (ov_x, ov_y)
+        fc_parts.append(f"[bg][fg]{overlay}={x}:{y}:shortest=1[comp0]")
         cur_lbl = "comp0"
 
         # 4. Title Pill overlay
         if title_in_idx >= 0:
-            fc_parts.append(f"[{cur_lbl}][{title_in_idx}:v]overlay=0:0:shortest=1[comp1]")
+            title_label = f"{title_in_idx}:v"
+            if cuda:
+                fc_parts.append(f"[{title_label}]format=yuva420p,hwupload[title]")
+                title_label = "title"
+            end_rule = "eof_action=repeat" if fast_chop else "shortest=1"
+            fc_parts.append(f"[{cur_lbl}][{title_label}]{overlay}=0:0:{end_rule}[comp1]")
             cur_lbl = "comp1"
 
         # 5. Karaoke `.ass` subtitle burn
         if part_ass and os.path.isfile(part_ass):
-            fc_parts.append(f"[{cur_lbl}]ass='{_ff_escape(part_ass)}'[vout]")
+            subtitle_fonts = capcut_text_styles.font_path(frame_cfg)
+            font_option = f":fontsdir='{_ff_escape(subtitle_fonts.parent)}'" if subtitle_fonts is not None else ""
+            fc_parts.append(f"[{cur_lbl}]ass='{_ff_escape(part_ass)}'{font_option}[vout]")
             cur_lbl = "vout"
+        if scene_in_idx >= 0:
+            fc_parts.append(f"[{cur_lbl}][{scene_in_idx}:v]overlay=0:{scene_top}:eof_action=pass[vscene]")
+            cur_lbl = "vscene"
 
         # 5b. Hạ toàn khung về độ phân giải xuất (tối đa 1080×1920) — overlay/sub giữ nguyên bố cục.
         if (out_w, out_h) != (cw, ch):
-            fc_parts.append(f"[{cur_lbl}]scale={out_w}:{out_h}:flags=lanczos,setsar=1[vscaled]")
+            scale = (f"scale_cuda={out_w}:{out_h}:interp_algo=lanczos" if cuda
+                     else f"scale={out_w}:{out_h}:flags=lanczos")
+            fc_parts.append(f"[{cur_lbl}]{scale},setsar=1[vscaled]")
             cur_lbl = "vscaled"
 
         # 5c. Gắn thẻ màu bt709 / tv range giống CapCut để player & TikTok nhận đúng màu.
@@ -1232,15 +1699,52 @@ def render_v2_final_parts(
         # Đuôi file giống CapCut: AAC LC 44.1kHz stereo ~192 kbps, 30fps, faststart.
         tail_args = [
             "-c:a", "aac", "-b:a", CAPCUT_AUDIO_BITRATE, "-ar", CAPCUT_AUDIO_SAMPLE_RATE, "-ac", "2",
-            "-r", "30", "-movflags", "+faststart", str(part_mp4),
+            "-r", "30", *(["-t", f"{out_dur:.6f}"] if scene_overlay else []),
+            "-movflags", "+faststart", str(part_mp4),
         ]
-        _run_ffmpeg_with_fallback(
-            base_cmd + enc_args + tail_args,
-            base_cmd + cpu_args + tail_args,
-            label=f"v2_render_p{p_idx}",
-        )
+        return part_mp4, part_name, base_cmd, tail_args
+
+    rendered_parts: list[str] = []
+    for offset, (t0, t1) in enumerate(ranges):
+        p_idx = first_index + offset
+        cancel_manager.check_cancelled()
+        started = time.monotonic()
+        # Fast Chop can plan cuts from YouTube's rounded duration before the MP4 arrives.
+        if fast_chop:
+            t1 = min(t1, total_dur)
+        playback_speed = eff_speed if need_speed or not fast_chop else 1.0
+        duration = max(0.5, t1 - t0) / playback_speed
+        if use_cuda:
+            logger.info("⚡ [Băm Nhanh] Part %d/%d · NVDEC → CUDA (scale, ghép khung) → NVENC", p_idx, total_parts)
+            part_mp4, part_name, base_cmd, tail = prepare_part(p_idx, t0, t1, duration, cuda=True)
+            cuda_args = enc_args.copy()
+            cuda_args[cuda_args.index("-pix_fmt") + 1] = "cuda"
+            use_cuda = _try_cuda_part(base_cmd + cuda_args + tail, (out_w, out_h), duration, p_idx)
+        if not use_cuda:
+            part_mp4, part_name, base_cmd, tail = prepare_part(p_idx, t0, t1, duration, cuda=False)
+            _run_ffmpeg_with_fallback(base_cmd + enc_args + tail, base_cmd + cpu_args + tail, label=f"v2_render_p{p_idx}")
         if not part_mp4.is_file() or part_mp4.stat().st_size < 10_000:
             raise RuntimeError(f"Xuất Part #{p_idx} ra file rỗng: {part_mp4}")
+        if fast_chop:
+            elapsed = max(0.001, time.monotonic() - started)
+            logger.info("⏱ [Băm Nhanh] Part %d/%d · %s · %.1fs · %.2fx · ~%.0f FPS",
+                        p_idx, total_parts, "CUDA + NVENC" if use_cuda else "Render thường",
+                        elapsed, duration / elapsed, 30 * duration / elapsed)
+        if action_manifest is not None:
+            from core.action_story_output import store_action_part, verify_action_mp4
+
+            qa = verify_action_mp4(part_mp4, action_expected_sec)
+            if action_visual_check is not None:
+                qa['framing'] = action_visual_check(part_mp4)
+            # Only reviewed files appear alongside the series manifest and captions.
+            part_mp4 = part_mp4.replace(out_dir / part_name)
+            action_manifest['encoder'] = enc_name
+            store_action_part(out_dir, action_manifest, p_idx, part_mp4, action_expected_sec,
+                              title_text, hashtags_text, qa)
+            if callable(on_part_ready):
+                on_part_ready(p_idx, total_parts, str(part_mp4))
+            return {"output_dir": str(out_dir), "parts": [str(part_mp4)], "caption_file": str(cap_file),
+                    "manifest_file": str(man_file), "encoder": enc_name, "qa": qa}
         rendered_parts.append(str(part_mp4))
         if callable(on_part_ready):
             try:

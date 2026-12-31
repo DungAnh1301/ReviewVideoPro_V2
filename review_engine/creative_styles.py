@@ -16,8 +16,7 @@ Routes each video automatically after Vision + Transcript comprehension into 3 d
    - High-retention human storytelling or analytical commentary matching `story_archetype` and
      `recommended_tone` without forced jokes or fictional comedy premises.
 
-All directives are written in clean, WAF-safe native English (compatible with XingchiAPI & AgentRouter)
-and instruct the model to think and write 100% natively in target `language`.
+Write editorial notes in English and audience-facing content in the target language.
 """
 
 from __future__ import annotations
@@ -25,6 +24,8 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+
+from review_engine.review_features import analysis_enabled
 
 _SERIOUS_TOPIC_KEYWORDS: tuple[str, ...] = (
     "tragedy", "tragic", "funeral", "bereavement", "death", "fatal", "murder", "homicide",
@@ -71,8 +72,16 @@ def is_truly_serious_content(comprehension: dict[str, Any] | None) -> bool:
         story_bible.get("story_archetype") or profile.get("story_archetype") or ""
     ).strip().lower()
 
-    has_serious_kw = any(kw in genre_blob for kw in _SERIOUS_TOPIC_KEYWORDS)
-    is_lifestyle_asmr = any(kw in genre_blob for kw in _LIFESTYLE_ASMR_EXEMPT_KEYWORDS)
+    # Avoid false positives such as "craft" in "aircraft" or "war" in "reward".
+    review = analysis_enabled('review')
+
+    def mentions(topic: str) -> bool:
+        if not review:
+            return topic in genre_blob
+        return bool(re.search(r"(?<!\w)" + re.escape(topic) + r"s?(?!\w)", genre_blob))
+
+    has_serious_kw = any(mentions(kw) for kw in _SERIOUS_TOPIC_KEYWORDS)
+    is_lifestyle_asmr = any(mentions(kw) for kw in _LIFESTYLE_ASMR_EXEMPT_KEYWORDS)
 
     if has_serious_kw and not is_lifestyle_asmr:
         return True
@@ -173,7 +182,7 @@ def build_pass2_creative_directive(
         arch = str(sb.get("story_archetype") or prof.get("story_archetype") or "storytelling_doc").strip()
         return (
             "\n=== AUTO CREATIVE MODE: HIGH-RETENTION SERIOUS / ANALYTICAL STORYTELLING ===\n"
-            f"- TARGET OUTPUT LANGUAGE: `{language}`. Think and write 100% natively in `{language}`.\n"
+            f"- Use English for editorial notes. Write audience-facing content naturally in `{language}`.\n"
             f"- DETECTED ARCHETYPE: `{arch}` | RECOMMENDED TONE: `{rec_tone}`.\n"
             "- STRICT TONE RESPECT: Humor is DISABLED for this topic. Do NOT force jokes, sarcasm, silly nicknames, "
             "or invented comedy premises (`running_gag` and `character_nicknames` MUST be empty strings `\"\"`).\n"
@@ -186,7 +195,7 @@ def build_pass2_creative_directive(
     if is_scene_locked_comedy_mode(creative_mode):
         return (
             "\n=== AUTO CREATIVE MODE: SCENE-LOCKED SITUATIONAL COMEDY (100% ON-SCREEN STAGE LOCK) ===\n"
-            f"- TARGET OUTPUT LANGUAGE: `{language}`. Think and write 100% natively in `{language}` using sharp everyday "
+            f"- Use English for editorial notes. Write audience-facing content naturally in `{language}` using sharp everyday "
             f"spoken humor, cultural idioms, and viral storytelling rhythm of `{language}` (NEVER literal translation!).\n"
             "\n"
             "CORE PHILOSOPHY — INVENT THE IN-ROOM COMEDY, LOCK 100% TO THE VISUALS:\n"
@@ -220,7 +229,7 @@ def build_pass2_creative_directive(
 
     return (
         "\n=== AUTO CREATIVE MODE: PLOT-FAITHFUL WITTY COMMENTARY (SUBTITLED / STORY VIDEO) ===\n"
-        f"- TARGET OUTPUT LANGUAGE: `{language}`. Write 100% natively in `{language}` using sharp, natural everyday wit "
+        f"- Use English for editorial notes. Write audience-facing content naturally in `{language}` using sharp, natural everyday wit "
         f"and comedic timing of `{language}` culture (NEVER literal translation!).\n"
         "- STAY 100% FAITHFUL to every real plot event, motive, and fact from the subtitles and visuals (NEVER invent fake off-screen subplots "
         "or contradict the real story!), WHILE narrating like a razor-sharp, entertaining friend watching right beside the viewer:\n"
@@ -247,7 +256,7 @@ def build_pass3a_creative_directive(
         return (
             "\n=== HIGH-RETENTION SERIOUS / ANALYTICAL STORYTELLER (100% FACT & TONE FAITHFUL) ===\n"
             f"- Core Editorial Angle: {premise}\n"
-            f"- LANGUAGE: Write 100% natively in `{language}` with natural spoken flow, vivid clarity, and authentic human presence.\n"
+            f"- Write internal notes in English. Write narration in `{language}` with natural spoken flow, vivid clarity, and authentic human presence.\n"
             "- STRICT RULES:\n"
             "  1. Keep 100% fidelity to `dialogue_snippets`, `story_bible`, and `visual_summary` — zero invented facts, zero forced jokes or sarcasm.\n"
             "  2. Build momentum through curiosity, sharp insight, cause-and-effect transitions, and emotional precision.\n"
@@ -267,7 +276,7 @@ def build_pass3a_creative_directive(
         return (
             "\n=== SCENE-LOCKED SITUATIONAL COMEDY WRITER (INVENT IN-ROOM HUMOR — 100% ANCHORED TO EVERY SHOT!) ===\n"
             f"{plan_anchor}"
-            f"- LANGUAGE: Write 100% natively in `{language}` using casual spoken rhythm, punchy timing, and real human humor.\n"
+            f"- Write internal notes in English. Write narration in `{language}` using casual spoken rhythm, punchy timing, and real human humor.\n"
             "\n"
             "THE 6 GOLDEN RULES OF SCENE-LOCKED COMEDY (FOLLOW EVERY SINGLE ONE):\n"
             "1. **100% ON-SCREEN STAGE LOCK (NO OFF-SCREEN RAMBLING!):**\n"
@@ -296,7 +305,7 @@ def build_pass3a_creative_directive(
     return (
         "\n=== PLOT-FAITHFUL WITTY STORYTELLER (100% REAL PLOT + SHARP ON-SCREEN WIT) ===\n"
         f"{plan_anchor}"
-        f"- LANGUAGE: Write 100% natively in `{language}` (casual spoken rhythm, contractions, sharp punchlines, zero robotic summary).\n"
+        f"- Write internal notes in English. Write narration in `{language}` (casual spoken rhythm, contractions, sharp punchlines, zero robotic summary).\n"
         "\n"
         "COMEDY COMMENTARY RULES:\n"
         "1. **100% FAITHFUL PLOT + HILARIOUS PERSONALITY:** Keep every real story event, name, motive, and outcome true to `dialogue_snippets` and `visual_summary` "

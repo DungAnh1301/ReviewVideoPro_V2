@@ -25,10 +25,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.antigravity_processor import AntigravityProcessor  # noqa: E402
+from core import cancel_manager  # noqa: E402
 from core import v2_pipeline_worker as worker_mod  # noqa: E402
 from core.config_manager import DEFAULT_CONFIG  # noqa: E402
 from review_engine import ai_preflight as pf  # noqa: E402
 from review_engine import llm_client as lc  # noqa: E402
+from review_engine.api_transport import ApiCallError  # noqa: E402
 
 
 class FakeResp:
@@ -342,6 +344,12 @@ class TestAgentRouterProbe(PreflightTestBase):
 # API pool / custom relay probe (text + vision)
 # ===========================================================================
 class TestPoolProbe(PreflightTestBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch("requests.sessions.Session.request", side_effect=AssertionError("no HTTP")))
+        self.enterContext(patch.object(pf, "_probe_agy", side_effect=AssertionError("no live AGY")))
+        self.addCleanup(cancel_manager.reset_cancel)
+
     @staticmethod
     def _pool_row(rid: str, name: str, key: str | None = None) -> dict:
         return {
@@ -385,7 +393,8 @@ class TestPoolProbe(PreflightTestBase):
 
     def test_pool_text_ok_but_vision_timeout_is_text_only_warning(self):
         cfg = self._pool_cfg()
-        with patch("requests.post", side_effect=[self._text_response(), requests.Timeout("read timed out")]) as post:
+        responses = [self._text_response(), requests.Timeout("read timed out"), requests.Timeout("read timed out")]
+        with patch("requests.post", side_effect=responses) as post:
             res = pf._probe_provider_raw("pool:p1", cfg, timeout=40)
         self.assertTrue(res.ok)
         self.assertEqual(res.status, "warn")
@@ -395,7 +404,8 @@ class TestPoolProbe(PreflightTestBase):
         self.assertIn("TEXT OK", res.detail)
         self.assertIn("VISION", res.detail)
         self.assertIn("Hết thời gian chờ API", res.detail)
-        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(post.call_args_list[1], post.call_args_list[2])
         self.assertLessEqual(post.call_args_list[0].kwargs["timeout"][1], pf.POOL_TEXT_PROBE_TIMEOUT)
         self.assertLessEqual(post.call_args_list[1].kwargs["timeout"][1], pf.POOL_VISION_PROBE_TIMEOUT)
         self.assertNotIn("fake-pool-key", res.detail)
@@ -405,8 +415,118 @@ class TestPoolProbe(PreflightTestBase):
         with patch("requests.post", return_value=FakeResp(401, text="unauthorized")) as post:
             res = pf._probe_provider_raw("pool:p1", cfg, timeout=10)
         self.assertFalse(res.ok)
-        self.assertEqual(res.error_code, "api_error")
+        self.assertEqual(res.error_code, "account")
         self.assertEqual(post.call_count, 1)
+
+    def test_unknown_or_transient_probe_retries_only_that_capability(self):
+        cfg = self._pool_cfg()
+        responses = [RuntimeError("unknown"), "OK", ApiCallError("busy", kind="transient"), "OK"]
+        with patch("review_engine.api_transport.call_api_entry", side_effect=responses) as call:
+            sess = pf.plan_routes(cfg, force=True)
+        self.assertEqual(sess.routes, {"text": "pool:p1", "vision": "pool:p1"})
+        self.assertEqual([bool(c.kwargs["images"]) for c in call.call_args_list], [False, False, True, True])
+        self.assertTrue(all(c.args[0]["id"] == "p1" for c in call.call_args_list))
+
+    def test_failed_text_probe_after_retry_can_still_use_selected_vision(self):
+        cfg = self._pool_cfg(self._pool_row("p1", "first"), self._pool_row("p2", "second"))
+        responses = [requests.Timeout(), requests.Timeout(), self._text_response(),
+                     self._text_response(), self._text_response()]
+        with patch("requests.post", side_effect=responses) as post:
+            sess = pf.plan_routes(cfg, force=True)
+        self.assertEqual(post.call_count, 5)
+        self.assertEqual(sess.results["pool:p1"].capabilities, ("vision",))
+        self.assertEqual(sess.routes, {"text": "pool:p2", "vision": "pool:p1"})
+
+    def test_ambiguous_probe_rejection_keeps_real_job_on_selection(self):
+        cfg = self._pool_cfg()
+        for responses in ([FakeResp(400), self._text_response()], [self._text_response(), FakeResp(403)]):
+            with self.subTest(responses=responses), patch("requests.post", side_effect=responses) as post:
+                sess = pf.plan_routes(cfg, force=True)
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual(sess.routes, {"text": "pool:p1", "vision": "pool:p1"})
+                self.assertTrue(sess.ok)
+                self.assertEqual(sess.results["pool:p1"].status, "warn")
+                self.assertIn("chưa xác minh", sess.results["pool:p1"].detail)
+
+    def test_explicit_unsupported_vision_is_not_retried(self):
+        responses = ["OK", ApiCallError("no image input", kind="capability")]
+        with patch("review_engine.api_transport.call_api_entry", side_effect=responses) as call:
+            result = pf.probe_provider("pool:p1", self._pool_cfg())
+        self.assertEqual(result.capabilities, ("text",))
+        self.assertEqual(call.call_count, 2)
+
+    def test_xingchi_confirmed_model_beats_ambiguous_probe_for_that_capability(self):
+        sol = dict(self._pool_row("p1", "Xingchi"), provider="xingchi", model="gpt-6.1-sol",
+                   url="https://api.xingchiapi.com/v1")
+        astra = dict(sol, id="p2", model="gpt-6.3-astra")
+        cfg = self._pool_cfg(sol, astra, self._pool_row("p3", "backup"))
+        responses = [ApiCallError("ambiguous", kind="request"), "OK", "OK", "OK"]
+        with patch("review_engine.api_transport.call_api_entry", side_effect=responses) as call:
+            session = pf.plan_routes(cfg, force=True)
+            self.assertEqual(session.routes, {"text": "pool:p1", "vision": "pool:p2"})
+            status = pf.cached_selection_result("pool:p1", cfg)
+            self.assertEqual(status.model, "TEXT gpt-6.1-sol · VISION gpt-6.3-astra")
+            self.assertEqual(status.status, "ok")
+            self.assertEqual(call.call_count, 4)
+
+    def test_xingchi_manual_test_and_strict_errors_stay_within_selected_group(self):
+        sol = dict(self._pool_row("p1", "Xingchi"), provider="xingchi", model="gpt-6.1-sol",
+                   url="https://api.xingchiapi.com/v1")
+        astra = dict(sol, id="p2", model="gpt-6.3-astra")
+        cfg = self._pool_cfg(sol, astra, dict(astra, id="p3", api="different-key"))
+        with patch("review_engine.api_transport.call_api_entry",
+                   side_effect=ApiCallError("model missing", kind="unavailable")) as call:
+            result = pf.probe_selection("pool:p1", cfg)
+            self.assertFalse(result.ok)
+            self.assertFalse(pf.cached_selection_result("pool:p2", cfg).ok)
+            session = pf.plan_routes(cfg, strict=True, force=True)
+        self.assertFalse(session.ok)
+        self.assertEqual([c.args[0]["id"] for c in call.call_args_list], ["p2", "p1"] * 2)
+        for model in (astra["model"], sol["model"]):
+            self.assertIn(model, session.error)
+            self.assertIn(model, result.detail)
+
+    def test_confirm_only_one_capability_ignores_and_preserves_cache(self):
+        cfg = self._pool_cfg()
+        with patch("review_engine.api_transport.call_api_entry", return_value="OK"):
+            pf.probe_provider("pool:p1", cfg)
+        for cap in ("text", "vision"):
+            for kind in ("request", "account", "transient", "response", "unavailable", "capability", "unknown"):
+                error = ApiCallError("bad fake-pool-key-p1", kind=kind)
+                with self.subTest(cap=cap, kind=kind), patch("review_engine.api_transport.call_api_entry",
+                                                            side_effect=error) as call:
+                    result = pf.confirm_pool_capability("pool:p1", cfg, cap)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.error_code, kind if kind != "unknown" else "response")
+                    self.assertNotIn("fake-pool-key", result.detail)
+                    call.assert_called_once()
+                    self.assertEqual(call.call_args.args[0]["id"], "p1")
+                    self.assertEqual(bool(call.call_args.kwargs["images"]), cap == "vision")
+                    self.assertTrue(pf.cached_result("pool:p1", cfg).ok)
+        with patch("review_engine.api_transport.call_api_entry", return_value="OK") as call:
+            result = pf.confirm_pool_capability("pool:p1", cfg, "vision")
+            self.assertTrue(result.ok)
+            self.assertEqual(result.capabilities, ("vision",))
+            self.assertEqual(pf.confirm_pool_capability("pool:gone", cfg, "text").error_code, "unavailable")
+            call.assert_called_once()
+
+    def test_cancel_before_and_during_confirmation_or_preflight(self):
+        cfg = self._pool_cfg()
+
+        def fail_after_stop(*args, **kwargs):
+            cancel_manager.request_cancel()
+            raise ApiCallError("network", kind="transient")
+
+        with patch("review_engine.api_transport.call_api_entry", side_effect=fail_after_stop) as call:
+            with self.assertRaises(InterruptedError):
+                pf.confirm_pool_capability("pool:p1", cfg, "text")
+            with self.assertRaises(InterruptedError):
+                pf.confirm_pool_capability("pool:p1", cfg, "text")
+            call.assert_called_once()
+            cancel_manager.reset_cancel()
+            with self.assertRaises(InterruptedError):
+                pf.plan_routes(cfg, force=True)
+            self.assertEqual(call.call_count, 2)
 
     def test_plan_routes_probes_next_pool_for_vision_when_primary_is_text_only(self):
         cfg = self._pool_cfg(
@@ -415,6 +535,7 @@ class TestPoolProbe(PreflightTestBase):
         )
         responses = [
             self._text_response(),            # p1 text OK
+            requests.Timeout("vision hang"),  # retry p1 once
             requests.Timeout("vision hang"),  # p1 vision unavailable
             self._text_response(),            # p2 text OK
             self._text_response(),            # p2 vision OK
@@ -426,7 +547,7 @@ class TestPoolProbe(PreflightTestBase):
         self.assertEqual(sess.vision_provider, "pool:p2")
         self.assertEqual(sess.results["pool:p1"].capabilities, ("text",))
         self.assertEqual(sess.results["pool:p2"].capabilities, ("text", "vision"))
-        self.assertEqual(post.call_count, 4)
+        self.assertEqual(post.call_count, 5)
 
     def test_plan_routes_can_require_text_only_for_condense(self):
         cfg = self._pool_cfg(
@@ -478,6 +599,30 @@ class TestPoolProbe(PreflightTestBase):
         self.assertEqual(sess.vision_provider, "pool:p2")
         summary = "\n".join(sess.summary_lines())
         self.assertIn("TEXT OK · VISION lỗi", summary)
+
+    def test_capability_failure_survives_later_unrelated_fallbacks(self):
+        cfg = self._pool_cfg(self._pool_row("p1", "first"), self._pool_row("p2", "second"))
+        sess = pf.plan_routes(cfg, probe=False)
+        self.assertEqual(sess.mark_failed("pool:p1", capability="text"), [("text", "pool:p1", "pool:p2")])
+        self.assertEqual(sess.vision_provider, "pool:p1")
+        self.assertEqual(sess.failed, set())
+        self.assertEqual(sess.mark_failed("pool:p1", capability="text"), [])
+        self.assertEqual(sess.mark_failed("pool:p2"), [("text", "pool:p2", "agy")])
+        self.assertEqual(sess.mark_failed("pool:p1", capability="vision"), [("vision", "pool:p1", "agy")])
+        self.assertEqual(sess.failed, {"pool:p2"})
+
+    def test_parallel_duplicate_reports_advance_once_per_capability(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        sess = self.make_session()
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            updates = list(executor.map(lambda cap: sess.mark_failed("agentrouter", capability=cap),
+                                        ("text", "vision", "text", "vision")))
+        self.assertEqual(sum(map(len, updates)), 2)
+        self.assertEqual(sess.routes, {"text": "xingchi", "vision": "xingchi"})
+        self.assertNotIn("agentrouter", sess.failed)
+        self.assertEqual(sess.mark_failed("xingchi", capability="vision"), [("vision", "xingchi", "agy")])
+        self.assertEqual(sess.text_provider, "xingchi")
 
 
 # ===========================================================================
@@ -895,7 +1040,7 @@ class TestLLMRouting(PreflightTestBase):
                 system_prompt="s", user_prompt="u", job_dir=self.tmp,
             )
         self.assertEqual(out, "ok")
-        self.assertEqual(mock_agy.call_args.kwargs["max_attempts"], 2)
+        self.assertEqual(mock_agy.call_args.kwargs["max_attempts"], 1)
 
         cfg_strict = make_cfg(ai_backend="agy", ai_fallback_mode="strict")
         sess_strict = self.make_session(cfg=cfg_strict)
@@ -1087,6 +1232,7 @@ class TestAgentRouterClientFixes(PreflightTestBase):
         mock_sleep.assert_not_called()
         counts = []
         for call in mock_post.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], (45, 600))
             content = call.kwargs["json"]["messages"][0]["content"]
             counts.append(sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url"))
         self.assertEqual(counts, [8, 6])
@@ -1122,6 +1268,7 @@ class TestAgentRouterClientFixes(PreflightTestBase):
                 )
         self.assertIn("429", str(cm.exception))
         self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(mock_post.call_args.kwargs["timeout"], (20, 600))
         mock_sleep.assert_not_called()
 
     def test_default_config_has_auto_fallback_mode(self):

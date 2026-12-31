@@ -202,6 +202,7 @@ def build_contiguous_spans(
     max_gap_sec: float = 0.15,
     edge_trim_sec: float = 0.04,
     domain_by_src: dict[str, ValidMediaDomain] | None = None,
+    *, bridge_microcuts: bool = True,
 ) -> list[ContiguousSpan]:
     """Merge strictly adjacent shots from the EXACT SAME (source_id, source_hash) into clean contiguous spans."""
     if not shots:
@@ -233,7 +234,7 @@ def build_contiguous_spans(
             gap = ns - (cur_e + edge_trim_sec)
             # Allow seamless merge across artificial_split or tiny natural micro-cut (<1.25s) if no forbidden range sits in between!
             eff_max_gap = max_gap_sec
-            if domain_by_src and src_path in domain_by_src and gap <= 1.25:
+            if bridge_microcuts and domain_by_src and src_path in domain_by_src and gap <= 1.25:
                 if not domain_by_src[src_path].overlaps_forbidden(cur_e, ns):
                     eff_max_gap = max(eff_max_gap, 1.25)
             if gap <= eff_max_gap:
@@ -344,6 +345,108 @@ def _pick_window_covering_core(
     return (round(win_s, 3), round(win_e, 3))
 
 
+def _fit_review_anchor(allowed, assigned, anchor, duration, policy, domains, clamp, used, lookup):
+    """Cut on either side of a verified frame without playing through black gaps.
+
+    Project the voice window onto a temporary timeline of approved, clean pieces.
+    A short adjacent shot may finish a sentence at the edge of a scene. Expose that
+    extension to the visual audit, and never borrow reserved or already used media.
+    """
+    sid = anchor['shot_id']
+    point, mark = float(anchor['source_sec']), float(anchor['audio_sec'])
+    if not 0 <= mark < duration:
+        return None
+
+    def pieces(shots):
+        # A short gap can be an unselected or reserved shot, even on a clean source.
+        spans = build_contiguous_spans(shots, .0005, policy.edge_trim_sec, domains, bridge_microcuts=False)
+        for span in spans:
+            limits = clamp(span, apply_ceil=True)
+            if limits:
+                for lo, hi in _subtract_used(*limits, used, min_piece=.25):
+                    yield span, lo, hi
+
+    approved = list(pieces([sh for sh in allowed if sh['shot_id'] in assigned]))
+    if not approved:
+        return None
+    # Only the immediate neighbour is eligible for contextual lead-in or tail.
+    # A gap between approved shots is a cut, never a licence to play intervening material.
+    first, last = approved[0][1], approved[-1][2]
+    left = right = None
+    if policy.allow_same_src_extension:
+        neighbours = [sh for sh in allowed if sh['shot_id'] not in assigned and
+                      (0 <= first - float(sh['end']) <= 1.35 or 0 <= float(sh['start']) - last <= 1.35)]
+        for piece in pieces(neighbours):
+            _, lo, hi = piece
+            if 0 <= first - hi <= 1.35:
+                left = piece
+            elif 0 <= lo - last <= 1.35 and right is None:
+                right = piece
+    sequence = ([left] if left else []) + approved + ([right] if right else [])
+    cursor = 0.
+    virtual = []
+    cue = None
+    for span, lo, hi in sequence:
+        if sid in span.shot_ids and lo <= point < hi:
+            cue = cursor + point - lo
+        virtual.append((span, lo, hi, cursor))
+        cursor += hi - lo
+    if cue is None:
+        return None
+    def windows():
+        clean_start = left[2] - left[1] if left else 0.
+        clean_end = cursor - (right[2] - right[1] if right else 0.)
+        for speed in (1., .94, 1.06, .88, 1.12, .82, policy.min_video_speed, policy.max_video_speed):
+            if not policy.min_video_speed <= speed <= policy.max_video_speed:
+                continue
+            start = cue - mark * speed
+            yield speed, start, 0.
+            # Without a measured word, prefer showing the entire verified action to
+            # padding the sentence with an unrelated shot. The estimated word must
+            # still fall INSIDE the same shot, and the actual peak must remain visible.
+            if anchor.get('timing') != 'estimate' or clean_end - clean_start < duration * speed:
+                continue
+            fitted = max(clean_start, min(start, clean_end - duration * speed))
+            shift = abs(fitted - start) / speed
+            if not 0 < shift <= min(3., .25 * duration) or not fitted <= cue < fitted + duration * speed:
+                continue
+            word = point + fitted - start
+            if float(lookup[sid]['start']) <= word < float(lookup[sid]['end']) and any(
+                    sid in span.shot_ids and lo <= min(word, point) and max(word, point) < hi
+                    for span, lo, hi, _ in virtual):
+                yield speed, fitted, shift
+
+    choices = []
+    for speed, start, shift in windows():
+        end = start + duration * speed
+        if start < -.0005 or end > cursor + .0005:
+            continue
+        clips, covered, extra = [], set(), 0.
+        for span, lo, hi, offset in virtual:
+            a = round(max(lo, lo + start - offset), 3)
+            b = round(min(hi, lo + end - offset), 3)
+            if a >= b:
+                continue
+            length = round((b - a) / speed, 3)
+            ids = _compute_covered_shot_ids(span.shot_ids, a, b, lookup)
+            if length < policy.min_segment_sec or not ids:
+                break
+            approved_ids = assigned.intersection(ids)
+            if not approved_ids:
+                extra += length
+            covered.update(approved_ids)
+            clips.append(SolvedSegment(sid if a <= point < b and sid in ids else ids[0],
+                                       span.source_id, span.source_hash, span.source_path, a, b, length,
+                                       speed, 'exact' if approved_ids else 'fallback_same_src', ids))
+        else:
+            if (sid in covered and len(clips) <= policy.max_segments_per_beat and
+                    extra <= min(3., .25 * duration) and abs(sum(c.out_duration for c in clips) - duration) < .01):
+                short = any(c.out_duration < 2. for c in clips) if shift else False
+                score = (bool(extra), -len(covered), short, shift, abs(1. - speed), len(clips), extra)
+                choices.append((score, tuple(clips)))
+    return min(choices, key=lambda x: x[0])[1] if choices else None
+
+
 def solve_beat_clips(
     assigned_shot_ids: list[str],
     same_group_shots: list[dict[str, Any]],
@@ -356,6 +459,8 @@ def solve_beat_clips(
     reserved_intervals_by_src: dict[tuple[str, str], list[tuple[float, float]]] | None = None,
     domain_by_src: dict[str, ValidMediaDomain] | None = None,
     max_forward_ceiling_sec: float | None = None,
+    action_anchor: dict[str, Any] | None = None,
+    prefer_assigned: bool = False,
 ) -> BeatSolveResult:
     """Solve visual clips for a Beat with continuous voice-driven elasticity, strict ValidMediaDomain, and anti-leapfrog guard."""
     pol = policy or SolvePolicy()
@@ -369,6 +474,8 @@ def solve_beat_clips(
     def _clamp_span(sp: ContiguousSpan, apply_ceil: bool = False) -> tuple[float, float] | None:
         eff_s = sp.start_sec if min_floor is None else max(sp.start_sec, min_floor)
         eff_e = sp.end_sec if (not apply_ceil or max_ceil is None) else min(sp.end_sec, max_ceil)
+        if action_anchor and max_ceil is not None:
+            eff_e = min(eff_e, max_ceil)
         if eff_e - eff_s < 0.4:
             return None
         return (round(eff_s, 3), round(eff_e, 3))
@@ -422,6 +529,14 @@ def solve_beat_clips(
     used_ranges = list(used_intervals_by_src.get(src_key) or [])
     if reserved_intervals_by_src:
         used_ranges.extend(reserved_intervals_by_src.get(src_key) or [])
+    if action_anchor and protected_sids:
+        # Protect ID-only reservations even in the single-span fallback, whose
+        # micro-cut merging can otherwise bridge a short, intentionally omitted shot.
+        for sid in protected_sids:
+            sh = shot_lookup.get(sid)
+            if (sh and str(sh.get('source_video') or '') == target_src_path
+                    and infer_source_id(sid, fallback='V1') == target_src_id):
+                used_ranges.append((float(sh['start']), float(sh['end'])))
 
     locked_group = [
         s for s in (same_group_shots or [])
@@ -436,13 +551,68 @@ def solve_beat_clips(
         locked_group, max_gap_sec=pol.max_gap_merge_sec, edge_trim_sec=pol.edge_trim_sec, domain_by_src=domain_by_src
     )
 
+    locked_src = [
+        s for s in (same_src_shots or [])
+        if infer_source_id(str(s.get("shot_id") or ""), fallback="V1") == target_src_id
+        and make_source_hash(str(s.get("source_video") or "")) == target_src_hash
+        and str(s.get("shot_id") or "") not in protected_sids
+    ]
+    if action_anchor and action_anchor.get('shot_id') in assigned_set:
+        sid = action_anchor['shot_id']
+        point, mark = float(action_anchor['source_sec']), float(action_anchor['audio_sec'])
+        # Fit the word to the verified frame inside the clean source domain, with no
+        # reuse of earlier extracts or material reserved for later beats.
+        allowed = locked_src if pol.allow_same_src_extension else locked_group
+        if pol.max_segments_per_beat > 1 and not pol.preserve_assigned_order:
+            aligned = _fit_review_anchor(allowed, assigned_set, action_anchor, need_dur, pol,
+                                         domain_by_src, _clamp_span, used_ranges, shot_lookup)
+            if aligned:
+                return BeatSolveResult(True, aligned)
+        spans = build_contiguous_spans(allowed, max_gap_sec=pol.max_gap_merge_sec,
+                                       edge_trim_sec=pol.edge_trim_sec, domain_by_src=domain_by_src)
+        choices = []
+        for span in spans:
+            if sid not in span.shot_ids:
+                continue
+            limits = _clamp_span(span, apply_ceil=True)
+            if not limits:
+                continue
+            for lo, hi in _subtract_used(*limits, used_ranges, min_piece=min_src_needed):
+                if not lo <= point < hi:
+                    continue
+                for rate in (1., .94, .88, .82, pol.min_video_speed):
+                    length = round(need_dur * rate, 3)
+                    if not pol.min_video_speed <= rate <= pol.max_video_speed or length > hi - lo + .0001:
+                        continue
+                    start = round(max(lo, min(point - mark * rate, hi - length)), 3)
+                    end = round(start + length, 3)
+                    if not start <= point < end:
+                        continue
+                    cov = _compute_covered_shot_ids(span.shot_ids, start, end, shot_lookup)
+                    if sid not in cov:
+                        continue
+                    miss = abs((point - start) / rate - mark)
+                    segment = SolvedSegment(sid, span.source_id, span.source_hash, span.source_path,
+                                            start, end, round(need_dur, 3), rate, 'exact', cov)
+                    choices.append((miss + .15 * abs(1 - rate), segment))
+        if choices:
+            return BeatSolveResult(True, (min(choices, key=lambda x: x[0])[1],))
+
     # --- PRIORITY 1: Single contiguous span covering core_sid inside group ---
     core_spans = [sp for sp in group_spans if core_sid in sp.shot_ids]
     other_group_spans = [sp for sp in group_spans if core_sid not in sp.shot_ids]
 
     if not (pol.preserve_assigned_order and len(assigned_objs) >= 2):
-        for sp in core_spans:
-            clamped = _clamp_span(sp)
+        # A black dip may leave the first approved shot too short. Prefer another
+        # complete approved span over extending backwards into unrelated footage.
+        approved = []
+        if prefer_assigned and not action_anchor:
+            approved = build_contiguous_spans([s for s in locked_src if s['shot_id'] in assigned_set],
+                                              max_gap_sec=pol.max_gap_merge_sec, edge_trim_sec=pol.edge_trim_sec,
+                                              domain_by_src=domain_by_src)
+            approved.sort(key=lambda span: core_sid not in span.shot_ids)
+        for sp in [*approved, *core_spans]:
+            clamped = _clamp_span(sp, apply_ceil=prefer_assigned)
             if clamped is None:
                 continue
             eff_s, eff_e = clamped
@@ -474,12 +644,6 @@ def solve_beat_clips(
                 )
                 return BeatSolveResult(True, (seg,))
 
-    locked_src = [
-        s for s in (same_src_shots or [])
-        if infer_source_id(str(s.get("shot_id") or ""), fallback="V1") == target_src_id
-        and make_source_hash(str(s.get("source_video") or "")) == target_src_hash
-        and str(s.get("shot_id") or "") not in protected_sids
-    ]
     src_spans = (
         build_contiguous_spans(locked_src, max_gap_sec=pol.max_gap_merge_sec, edge_trim_sec=pol.edge_trim_sec, domain_by_src=domain_by_src)
         if pol.allow_same_src_extension

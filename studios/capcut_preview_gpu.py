@@ -1,11 +1,11 @@
 """GPU Preview Renderer (OpenGL shader) cho Studio Khung Hình — ReviewVideo Pro V2.
 
-Toàn bộ xử lý ảnh của khung preview được làm trên GPU (RTX/Intel/AMD qua OpenGL):
+Xử lý màu và ghép lớp của khung preview dùng GPU (RTX/Intel/AMD qua OpenGL):
   - Nạp khung video (BGR uint8) trực tiếp lên texture + mipmap do GPU tạo.
   - Smart HDR, 8-Color HSL, Light/Color, làm nét, vignette: tính trong fragment shader.
   - Bộ lọc CapCut PC gốc: LUT 64³ đóng gói thành atlas 512×512 RGBA32F, tra tam tuyến tính
     bằng phần cứng texture filtering (GL_LINEAR) + trộn cường độ %.
-  - Nền blur CapCut: blur bằng 17 tap trong shader trên chính texture video (không dùng CPU).
+  - Nền blur dùng ảnh Gaussian nhỏ, cùng công thức với CPU preview và bản xuất.
   - Ghép lớp: nền trong khung, video graded, viền crop bo góc, phần video tràn khung mờ 28%,
     chế độ so sánh GỐC/HDR (split).
 Overlay chữ/khung kéo (title, sub karaoke, safe-zone, handles) vẫn vẽ bằng QPainter đè lên trên.
@@ -17,6 +17,8 @@ from typing import Any
 
 import numpy as np
 from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram, QOpenGLVertexArrayObject
+
+from core.canvas_backgrounds import blur_work_size, render_live_blur_bgr
 
 # Raw OpenGL constants (desktop GL, tương thích OpenGL 3.3+)
 GL_TEXTURE_2D = 0x0DE1
@@ -93,10 +95,8 @@ uniform float u_filter_sharp;
 uniform vec4 u_vig_rect;    // vùng crop trong uv nguồn (x0, y0, w, h)
 
 // Background
-uniform int u_bg_mode;      // 0 blur | 1 black | 2 color | 3 texture(style/image) | 4 gradient
+uniform int u_bg_mode;      // 1 black | 2 color | 3 texture(blur/style/image) | 4 gradient
 uniform vec3 u_bg_color;
-uniform float u_bg_blur;
-uniform float u_src_aspect;
 uniform float u_bg_tex_aspect;
 
 vec3 rgb2hsv(vec3 c) {
@@ -275,30 +275,6 @@ vec3 gradientColor(vec2 q) {
     return mix(c1, c2, (t - 0.5) * 2.0);
 }
 
-vec3 bgBlurColor(vec2 q, float canvas_aspect) {
-    vec2 sc = vec2(1.0);
-    if (u_src_aspect > canvas_aspect) sc.x = canvas_aspect / u_src_aspect;
-    else sc.y = u_src_aspect / canvas_aspect;
-    vec2 uv0 = (q - 0.5) * sc + 0.5;
-    // sigma tính theo ảnh nền chuẩn 260 px rộng (giống render_live_blur_bgr)
-    float sqx = u_bg_blur / 260.0;
-    float sqy = u_bg_blur * canvas_aspect / 260.0;
-    vec2 duv = vec2(sqx * sc.x, sqy * sc.y);
-    vec3 acc = texture(u_tex, uv0).rgb * 0.18;
-    float wsum = 0.18;
-    for (int i = 0; i < 16; i++) {
-        float fi = float(i);
-        float ang = fi * 2.39996323;
-        float r = sqrt((fi + 0.5) / 16.0) * 1.9;
-        float w = exp(-(r * r) * 0.5);
-        vec2 off = vec2(cos(ang), sin(ang)) * r * duv;
-        acc += texture(u_tex, uv0 + off).rgb * w;
-        wsum += w;
-    }
-    vec3 col = gradeRGB(acc / wsum);
-    return col * 0.82;
-}
-
 vec3 bgTexColor(vec2 q, float canvas_aspect) {
     vec2 sc = vec2(1.0);
     if (u_bg_tex_aspect > canvas_aspect) sc.x = canvas_aspect / u_bg_tex_aspect;
@@ -347,7 +323,6 @@ void main() {
         if (u_bg_mode == 1) bg = vec3(0.0);
         else if (u_bg_mode == 2) bg = u_bg_color;
         else if (u_bg_mode == 3) bg = bgTexColor(q, ca);
-        else if (u_bg_mode == 0 && u_has_frame == 1) bg = bgBlurColor(q, ca);
         outCol = bg;
         if (vcov > 0.0) outCol = mix(outCol, vcol, vcov);
     } else {
@@ -382,6 +357,10 @@ class PreviewGPURenderer:
         self._lut_tex: dict[str, int] = {}
         self._bg_tex: dict[str, int] = {}
         self._bg_aspects: dict[str, float] = {}
+        self._frame_bgr: np.ndarray | None = None
+        self._live_bg_tex = 0
+        self._live_bg_size = (0, 0)
+        self._live_bg_key: tuple[int, int, int] | None = None
         self._error: str = ""
 
     # ------------------------------------------------------------------ init
@@ -444,6 +423,8 @@ class PreviewGPURenderer:
             return
         if not bgr.flags["C_CONTIGUOUS"]:
             bgr = np.ascontiguousarray(bgr)
+        self._frame_bgr = bgr
+        self._live_bg_key = None
         h, w = bgr.shape[:2]
         fn = self.fn
         fn.glBindTexture(GL_TEXTURE_2D, self.video_tex)
@@ -480,6 +461,38 @@ class PreviewGPURenderer:
             fn.glGenerateMipmap(GL_TEXTURE_2D)
         finally:
             fn.glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+
+    def get_live_bg_texture(self, width: int, height: int, strength: int) -> tuple[int, float]:
+        """Refresh a reusable small texture once per video frame or blur change."""
+        if self._frame_bgr is None:
+            return 0, 1.0
+        bw, bh = blur_work_size(width, height)
+        key = (bw, bh, strength)
+        if self._live_bg_key != key:
+            bgr = render_live_blur_bgr(self._frame_bgr, bw, bh, strength)
+            fn = self.fn
+            if not self._live_bg_tex:
+                self._live_bg_tex = self._gen_tex()
+            fn.glActiveTexture(GL_TEXTURE0 + 2)
+            fn.glBindTexture(GL_TEXTURE_2D, self._live_bg_tex)
+            fmt = GL_BGR if self._bgr_upload else GL_RGB
+            data = bgr if self._bgr_upload else np.ascontiguousarray(bgr[:, :, ::-1])
+            try:
+                fn.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+                if self._live_bg_size != (bw, bh):
+                    fn.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, bw, bh, 0, fmt, GL_UNSIGNED_BYTE, data)
+                    fn.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+                    fn.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+                    fn.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+                    fn.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+                    self._live_bg_size = (bw, bh)
+                else:
+                    fn.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bw, bh, fmt, GL_UNSIGNED_BYTE, data)
+            finally:
+                fn.glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+                fn.glActiveTexture(GL_TEXTURE0)
+            self._live_bg_key = key
+        return self._live_bg_tex, width / height
 
     def get_lut_texture(self, effect_id: str, eff_rgb: np.ndarray) -> int:
         """Tạo (cache) texture atlas 512×512 RGBA32F cho bộ lọc CapCut."""
@@ -644,8 +657,6 @@ class PreviewGPURenderer:
         self._u1i("u_bg_mode", int(prm["bg_mode"]))
         bc = prm["bg_color"]
         self._u3f("u_bg_color", bc[0], bc[1], bc[2])
-        self._u1f("u_bg_blur", float(prm["bg_blur"]))
-        self._u1f("u_src_aspect", float(prm["src_aspect"]))
         self._u1f("u_bg_tex_aspect", float(prm.get("bg_tex_aspect") or 1.0))
 
         self.vao.bind()

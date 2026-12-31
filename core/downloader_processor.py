@@ -1,3 +1,5 @@
+import errno
+import json
 import os
 import sys
 import subprocess
@@ -7,6 +9,7 @@ import numpy as np
 import re
 import time
 import unicodedata
+from urllib.parse import urlsplit
 
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
@@ -20,6 +23,8 @@ except ImportError:
     logger = logging.getLogger("DownloaderProcessor")
 
 import yt_dlp
+from yt_dlp.postprocessor.common import PostProcessor
+from yt_dlp.utils import update_url_query
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -64,8 +69,75 @@ MIN_SOURCE_DURATION_SEC = 5.0
 MIN_HIGH_SKIP_HEIGHT = 480
 MIN_HIGH_PREFERRED_HEIGHT = 720
 INVALID_HIGH_MAX_HEIGHT = 360
-# source_video.f399.mp4 / source_video.f140.m4a — leftover DASH trước khi merge.
-_YTDLP_FORMAT_LEFTOVER_RE = re.compile(r"\.f\d+\.(mp4|m4a|webm)$", re.IGNORECASE)
+# DASH tracks may use suffixed IDs such as source_video.f140-1.m4a.
+_YTDLP_FORMAT_LEFTOVER_RE = re.compile(r"\.f[\w-]+\.(mp4|m4a|webm|mkv|ts)$", re.IGNORECASE)
+_YT_FRAGMENT_BYTES = 10 * 1024 * 1024
+
+
+def _audio_only(track):
+    return track.get("vcodec") == "none" and track.get("acodec") not in (None, "", "none")
+
+
+class _RestoreMergeOrderPP(PostProcessor):
+    """Keep the usual video-first MP4 stream order after downloading audio first."""
+
+    def run(self, info):
+        if info.get("__files_to_merge"):
+            info["requested_formats"].reverse()
+            info["__files_to_merge"].reverse()
+        return [], info
+
+
+class _FastChopDownloadPP(PostProcessor):
+    """Adapt only the tracks yt-dlp already selected, preserving resolution and language."""
+
+    def __init__(self, downloader, *, parallel, audio_first, on_selected=None):
+        super().__init__(downloader)
+        self.parallel = parallel
+        self.audio_first = audio_first
+        self.on_selected = on_selected
+
+    def run(self, info):
+        if self.on_selected:
+            self.on_selected(info)
+        selected = info.get("requested_formats") or []
+        if (len(selected) != 2 or info.get("is_live")
+                or info.get("live_status") in ("is_live", "post_live", "is_upcoming")
+                or any(not track.get("protocol") or track.get("is_live") for track in selected)
+                or sum(_audio_only(track) for track in selected) != 1):
+            return [], info
+        tracks = [dict(track) for track in selected]
+        if self.audio_first and _audio_only(tracks[1]):
+            tracks.reverse()
+            info.setdefault("__postprocessors", []).append(_RestoreMergeOrderPP(self._downloader))
+        if self.parallel:
+            for track in tracks:
+                size = track.get("filesize")
+                url = track.get("url") or ""
+                media = urlsplit(url)
+                if (track.get("protocol") != "https" or media.scheme != "https"
+                        or not (media.hostname == "googlevideo.com" or (media.hostname or "").endswith(".googlevideo.com"))
+                        or track.get("fragments") or track.get("is_from_start")
+                        or not isinstance(size, int) or size <= _YT_FRAGMENT_BYTES):
+                    continue
+                # Same byte-range query as yt-dlp's YouTube DASH extractor. Tracks
+                # lacking an exact filesize must remain available to the selector.
+                track["fragments"] = [
+                    {"url": update_url_query(url, {"range": f"{start}-{min(start + _YT_FRAGMENT_BYTES, size) - 1}"})}
+                    for start in range(0, size, _YT_FRAGMENT_BYTES)
+                ]
+                track["protocol"] = "http_dash_segments"
+                # Do not send a second HTTP Range header inside each query range.
+                track["downloader_options"] = dict(track.get("downloader_options") or {})
+                track["downloader_options"].pop("http_chunk_size", None)
+                track["_fast_chop_bytes"] = size
+        info["requested_formats"] = tracks
+        info["protocol"] = "+".join(track["protocol"] for track in tracks)
+        return [], info
+
+
+class MembersOnlyVideoError(RuntimeError):
+    """YouTube từ chối video hội viên với cookie hiện tại."""
 
 
 class DownloaderProcessor:
@@ -556,6 +628,54 @@ class DownloaderProcessor:
         return str(fid) if fid else "?"
 
     @staticmethod
+    def _selected_audio_language(info_dict: dict) -> str:
+        """Read language from the selected audio rather than the video's other tracks."""
+        selected = info_dict.get("requested_formats") or info_dict.get("requested_downloads")
+        if isinstance(selected, list) and selected:
+            for track in selected:
+                if isinstance(track, dict):
+                    language = DownloaderProcessor._selected_audio_language(track)
+                    if language:
+                        return language
+            return ""
+        if info_dict.get("acodec") in (None, "", "none"):
+            return ""
+        language = info_dict.get("language")
+        if not isinstance(language, str):
+            return ""
+        language = language.strip()
+        return "" if language.lower() in ("und", "mul", "zxx") else language
+
+    @staticmethod
+    def _read_source_metadata(dest_path: str, url: str) -> dict:
+        """Restore only metadata belonging to the unchanged downloaded file."""
+        try:
+            source = Path(dest_path)
+            metadata = json.loads(source.with_suffix(".source.json").read_text(encoding="utf-8"))
+            stat = source.stat()
+            if not isinstance(metadata, dict) or (
+                metadata.get("preserve_original_language") is not True
+                or metadata.get("source_url") != url
+                or metadata.get("size") != stat.st_size
+                or metadata.get("mtime_ns") != stat.st_mtime_ns
+            ):
+                return {}
+            title = metadata.get("title")
+            duration = metadata.get("duration")
+            language = metadata.get("language")
+            format_id = metadata.get("format_id")
+            if not all(isinstance(value, str) for value in (title, language, format_id)):
+                return {}
+            if not isinstance(duration, (int, float)) or not 0 <= duration < 100_000_000:
+                return {}
+            return {
+                "title": title, "duration": duration,
+                "_audio_language": language, "format_id": format_id,
+            }
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    @staticmethod
     def _is_progressive_18(info_dict: dict) -> bool:
         """True nếu yt-dlp chọn muxed format 18 (360p progressive)."""
         if not info_dict:
@@ -576,9 +696,27 @@ class DownloaderProcessor:
         return "416" in msg and ("range" in msg or "satisfiable" in msg)
 
     @staticmethod
+    def _is_disk_full(exc) -> bool:
+        return (getattr(exc, "errno", None) == errno.ENOSPC
+                or getattr(exc, "winerror", None) in (39, 112)
+                or any(message in str(exc).lower() for message in (
+                    "no space left on device", "[errno 28]",
+                    "not enough space on the disk", "not enough disk space",
+                )))
+
+    @staticmethod
     def _is_format_unavailable(exc) -> bool:
         """yt-dlp: selector không khớp bất kỳ format nào — đừng retry cùng height>=."""
         return "requested format is not available" in str(exc).lower()
+
+    @staticmethod
+    def _is_members_only(exc) -> bool:
+        message = str(exc).lower()
+        return any(marker in message for marker in (
+            "join this channel to get access",
+            "members-only content",
+            "members-only video",
+        ))
 
     @classmethod
     def source_is_usable(cls, path: str) -> bool:
@@ -627,11 +765,12 @@ class DownloaderProcessor:
         return True
 
     @classmethod
-    def cleanup_ytdlp_resume_junk(cls, folder: str, log_fn=None) -> int:
+    def cleanup_ytdlp_resume_junk(cls, folder: str, log_fn=None, target_path: str = None) -> int:
         """
         Xóa leftover resume của yt-dlp trong job folder:
-        *.part, *.ytdl, source_video.f399.mp4 / *.f*.m4a.
+        *.part, *.ytdl, *.temp.mp4 và track định dạng như *.f140-1.m4a.
         Không đụng source_video.mp4 / source_video_low.mp4 (kể cả khi chưa validate).
+        target_path giới hạn việc dọn vào đúng lượt tải HD hoặc low-res.
         """
         info = log_fn or logger.info
         if not folder or not os.path.isdir(folder):
@@ -641,14 +780,18 @@ class DownloaderProcessor:
         except OSError:
             return 0
         removed = 0
+        target_prefix = Path(target_path).stem.lower() + "." if target_path else ""
         for name in names:
             if name in FINAL_VIDEO_NAMES:
                 continue
             lower = name.lower()
+            if target_prefix and not lower.startswith(target_prefix):
+                continue
             is_junk = (
                 lower.endswith(".part")
                 or lower.endswith(".ytdl")
                 or lower.endswith(".not_hd.tmp.mp4")
+                or lower.endswith(".temp.mp4")
                 or ".part-frag" in lower
                 or _YTDLP_FORMAT_LEFTOVER_RE.search(name) is not None
             )
@@ -692,13 +835,28 @@ class DownloaderProcessor:
         _dl_start_ts = time.monotonic()
         _last_good_ts = _dl_start_ts
         _last_good_bytes = 0
+        _last_log_ts = _dl_start_ts
+        _current_file = None
+        opts = cls.apply_cookies_to_opts(ydl_opts, url=url)
+        fast_chop = opts.pop("_fast_chop", False)
+        on_audio_ready = opts.pop("_on_audio_ready", None)
+        on_selected = opts.pop("_on_selected", None)
+        check_cancelled = opts.pop("_check_cancelled", None)
 
         def my_hook(d):
-            nonlocal _last_good_ts, _last_good_bytes
+            nonlocal _last_good_ts, _last_good_bytes, _last_log_ts, _current_file
+            if check_cancelled:
+                check_cancelled()
+            filename = d.get("filename") or ""
+            track = d.get("info_dict") or {}
             if d['status'] == 'downloading':
                 now_ts = time.monotonic()
                 elapsed = now_ts - _dl_start_ts
                 dl_bytes = int(d.get('downloaded_bytes') or 0)
+                if fast_chop and filename != _current_file:
+                    _current_file = filename
+                    _last_good_ts = _last_log_ts = now_ts
+                    _last_good_bytes = 0
                 if dl_bytes - _last_good_bytes >= 65536:
                     _last_good_bytes = dl_bytes
                     _last_good_ts = now_ts
@@ -713,6 +871,16 @@ class DownloaderProcessor:
                     # YouTube: allow long 1080p videos, only abort if truly stalled (<64KB progress for 35s)
                     if (now_ts - _last_good_ts) > 35.0:
                         raise TimeoutError("YouTube CDN đứng hình quá 35s không nhận thêm dữ liệu — cắt kết nối để thử lại.")
+
+                if fast_chop:
+                    if now_ts - _last_log_ts >= 5:
+                        _last_log_ts = now_ts
+                        total = track.get("filesize") or d.get("total_bytes")
+                        target = f"/{total / 1e6:.1f}" if total else ""
+                        speed = float(d.get("speed") or 0) / 1e6
+                        kind = "âm thanh" if _audio_only(track) else "video"
+                        logger.info(f"📥 [Băm Nhanh] Tải {kind} {dl_bytes / 1e6:.1f}{target} MB · {speed:.1f} MB/s")
+                    return
 
                 p = d.get('_percent_str', '0.0%').strip()
                 s = d.get('_speed_str', '0 B/s').strip()
@@ -753,6 +921,19 @@ class DownloaderProcessor:
                     pass
 
             elif d['status'] == 'finished':
+                if fast_chop:
+                    _current_file = None
+                    expected = track.get("_fast_chop_bytes")
+                    if expected and os.path.getsize(filename) != expected:
+                        raise RuntimeError(f"Tệp {track.get('format_id')} tải sai dung lượng, cần tải lại theo cách thường.")
+                    if on_audio_ready and _audio_only(track) and os.path.isfile(filename):
+                        try:
+                            on_audio_ready(filename, track)
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(f"⚠️ [Băm Nhanh] Không xử lý sớm được âm thanh ({exc}), tiếp tục tải video.")
+                    return
                 if hasattr(cls, "_dl_line_index"):
                     delattr(cls, "_dl_line_index")
                 try:
@@ -760,14 +941,22 @@ class DownloaderProcessor:
                 except Exception:
                     pass
 
-        opts = cls.apply_cookies_to_opts(ydl_opts, url=url)
         opts['progress_hooks'] = [my_hook]
         opts['quiet'] = True
         opts['no_warnings'] = True
 
         def _execute_extract(target_opts):
+            if check_cancelled:
+                check_cancelled()
             with yt_dlp.YoutubeDL(target_opts) as ydl:
+                if fast_chop:
+                    ydl.add_post_processor(_FastChopDownloadPP(
+                        ydl, parallel=target_opts.get("concurrent_fragment_downloads", 1) > 1,
+                        audio_first=bool(on_audio_ready), on_selected=on_selected,
+                    ), when="before_dl")
                 info_dict = ydl.extract_info(url, download=True) or {}
+                if check_cancelled:
+                    check_cancelled()
                 if not os.path.exists(dest_path):
                     prepared = ydl.prepare_filename(info_dict)
                     if prepared and os.path.exists(prepared) and os.path.abspath(prepared) != os.path.abspath(dest_path):
@@ -797,7 +986,14 @@ class DownloaderProcessor:
 
         try:
             return _execute_extract(opts)
+        except InterruptedError:
+            raise
         except Exception as e:
+            # yt-dlp can wrap a progress hook's InterruptedError in DownloadError.
+            if check_cancelled:
+                check_cancelled()
+            if cls._is_members_only(e):
+                raise
             err_str = str(e)
             is_bot_or_cookie = (
                 "The page needs to be reloaded" in err_str
@@ -811,8 +1007,13 @@ class DownloaderProcessor:
                 opts_no_cookie.pop("cookiefile", None)
                 try:
                     return _execute_extract(opts_no_cookie)
-                except Exception:
-                    pass
+                except InterruptedError:
+                    raise
+                except Exception as fallback_error:
+                    if check_cancelled:
+                        check_cancelled()
+                    if cls._is_members_only(fallback_error):
+                        raise
 
             if "No video formats found" in err_str or "Confirm you are on the latest version" in err_str:
                 logger.warning("🚀 [AUTO UPGRADE] Phát hiện yt-dlp cũ gây lỗi No video formats found. Đang tự động nâng cấp yt-dlp...")
@@ -831,7 +1032,13 @@ class DownloaderProcessor:
                 # Thử với cookie trước, nếu không được mới tháo cookie
                 try:
                     return _execute_extract(opts_bypass)
-                except Exception:
+                except InterruptedError:
+                    raise
+                except Exception as fallback_error:
+                    if check_cancelled:
+                        check_cancelled()
+                    if cls._is_members_only(fallback_error):
+                        raise
                     opts_bypass.pop("cookiefile", None)
                     return _execute_extract(opts_bypass)
 
@@ -846,22 +1053,26 @@ class DownloaderProcessor:
         info = log_fn or logger.info
         folder = os.path.dirname(dest_path) or "."
         os.makedirs(folder, exist_ok=True)
-        cls.cleanup_ytdlp_resume_junk(folder, log_fn=info)
 
         if validator(dest_path):
             info(skip_log)
             return {"duration": cls.probe_duration_sec(dest_path), "_skipped": True}
 
+        cls.cleanup_ytdlp_resume_junk(folder, log_fn=info, target_path=dest_path)
         cls._remove_invalid_final(dest_path, validator, log_fn=info)
 
         opts = dict(ydl_opts)
         try:
             info_dict = cls._ytdlp_download_to(url, dest_path, opts)
+        except InterruptedError:
+            raise
         except Exception as e:
+            if opts.get("_check_cancelled"):
+                opts["_check_cancelled"]()
             if not cls._is_http_416(e):
                 raise
             info("⚠️ [NHÁNH 1] HTTP 416 (Requested range not satisfiable) — dọn file dở và xử lý lại.")
-            cls.cleanup_ytdlp_resume_junk(folder, log_fn=info)
+            cls.cleanup_ytdlp_resume_junk(folder, log_fn=info, target_path=dest_path)
             if validator(dest_path):
                 info(skip_log)
                 return {"duration": cls.probe_duration_sec(dest_path), "_skipped": True}
@@ -869,6 +1080,9 @@ class DownloaderProcessor:
             retry_opts = dict(opts)
             retry_opts["continuedl"] = False
             retry_opts["nopart"] = True
+            if opts.get("_fast_chop"):
+                retry_opts["concurrent_fragment_downloads"] = 1
+                retry_opts["nopart"] = False
             retry_opts["overwrites"] = True
             info("🔁 [NHÁNH 1] Tải lại từ đầu (continuedl=False) sau lỗi 416...")
             info_dict = cls._ytdlp_download_to(url, dest_path, retry_opts)
@@ -911,20 +1125,62 @@ class DownloaderProcessor:
         return target, target
 
     @classmethod
-    def download_high_res_video(cls, url: str, dest_path: str, ydl_opts: dict = None, log_fn=None) -> dict:
+    def download_high_res_video(
+        cls, url: str, dest_path: str, ydl_opts: dict = None, log_fn=None,
+        *, preserve_original_language: bool = False, fast_chop: bool = False, on_audio_ready=None,
+        on_metadata_ready=None, check_cancelled=None,
+    ) -> dict:
         """
-        Tải source_video.mp4 — Cơ chế 3 lần thử (16 -> 8 -> 1 luồng) kèm log gọn gàng, trực quan.
+        Tải nguồn HD. Băm Nhanh có thể nhận tệp âm thanh trước khi ghép video.
+        on_audio_ready phải đọc hoặc sao chép tệp ngay vì yt-dlp sẽ dọn tệp sau khi ghép.
+        on_metadata_ready nhận title, _audio_language và duration khi chọn luồng hoặc dùng cache.
+        Callback chạy trên luồng tải, nên giao việc dài cho luồng khác và đối chiếu kết quả cuối.
+        check_cancelled có thể phát sinh InterruptedError để dừng riêng lượt tải này.
         """
         info = log_fn or logger.info
         opts = dict(ydl_opts or {})
+        if check_cancelled:
+            check_cancelled()
+            opts["_check_cancelled"] = check_cancelled
         folder = os.path.dirname(dest_path) or "."
-        opts.setdefault("outtmpl", os.path.join(folder, "source_video.%(ext)s"))
+        opts.setdefault("outtmpl", os.path.splitext(dest_path)[0] + ".%(ext)s")
         opts.setdefault("merge_output_format", "mp4")
         opts.setdefault("noplaylist", True)
         opts.setdefault("nocheckcertificate", True)
         opts.setdefault("nopart", True)
 
         is_tiktok = cls._is_tiktok_url(url)
+        if fast_chop:
+            host = urlsplit(url).hostname or ""
+            fast_chop = host in ("youtube.com", "youtu.be") or host.endswith((".youtube.com", ".youtu.be"))
+
+        # Keep this state across yt-dlp retries. Only forward public metadata, never
+        # the full info dict containing media URLs, headers or downloader options.
+        last_selection = None
+
+        def notify_metadata(details):
+            nonlocal last_selection
+            if check_cancelled:
+                check_cancelled()
+            if not fast_chop or not on_metadata_ready:
+                return
+            title = str(details.get("title") or "").strip()
+            language = details.get("_audio_language") or cls._selected_audio_language(details)
+            if not title or last_selection == (title, language):
+                return
+            last_selection = (title, language)
+            try:
+                on_metadata_ready({
+                    "title": title, "_audio_language": language, "duration": details.get("duration") or 0,
+                })
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                logger.warning("⚠️ [Băm Nhanh] Không xử lý sớm được thông tin video (%s).", type(exc).__name__)
+
+        if fast_chop:
+            opts.update(_fast_chop=True, _on_audio_ready=on_audio_ready, _on_selected=notify_metadata,
+                        skip_unavailable_fragments=False, nopart=False)
         if not is_tiktok:
             opts.setdefault("headers", YT_HEADERS)
         opts.setdefault("socket_timeout", 15 if is_tiktok else 20)
@@ -932,7 +1188,7 @@ class DownloaderProcessor:
         # Với TikTok, nhiều video gốc là 576x1024 hoặc 540x960 nên ưu tiên 1080p -> 720p -> 540p.
         if is_tiktok:
             opts["format"] = "bestvideo[height>=1080]+bestaudio/best[height>=1080]/bestvideo[height>=720]+bestaudio/best[height>=720]/best[height>=540]/best"
-            opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
+            opts["format_sort"] = ["res:1080", "fps", "ext:mp4:m4a"]
         else:
             # Ưu tiên 1080p -> 1920w (21:9 cinema) -> 720p -> 1280w (HD cắt viền như 1280x700) -> 480p/best (tránh lỗi 'Requested format is not available')
             opts["format"] = (
@@ -942,7 +1198,16 @@ class DownloaderProcessor:
                 "bestvideo[width>=1280]+bestaudio/best[width>=1280]/"
                 "bestvideo[height>=480]+bestaudio/best[height>=480]/best"
             )
-            opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
+            opts["format_sort"] = ["res:1080", "fps", "ext:mp4:m4a"]
+            if preserve_original_language:
+                # YouTube marks original audio above dubbed/default tracks. Keep that
+                # preference ahead of the container choice, which can favour a dub.
+                opts["format_sort"].insert(0, "lang")
+                extractor_args = dict(opts.get("extractor_args") or {})
+                youtube_args = dict(extractor_args.get("youtube") or {})
+                youtube_args.pop("lang", None)
+                extractor_args["youtube"] = youtube_args
+                opts["extractor_args"] = extractor_args
 
         if cls.high_res_is_usable(dest_path, allow_540p=is_tiktok):
             info("⏭️ [NHÁNH 1] Đã có source_video.mp4 hợp lệ (HD) — bỏ qua tải lại.")
@@ -950,6 +1215,10 @@ class DownloaderProcessor:
                 "duration": cls.probe_duration_sec(dest_path),
                 "_skipped": True,
             }
+            if preserve_original_language:
+                info_dict.update(cls._read_source_metadata(dest_path, url))
+                info_dict.setdefault("_audio_language", "")
+            notify_metadata(info_dict)
             w, h, fmt_label = cls._log_high_result(dest_path, info_dict)
             info_dict["_high_ok"] = True
             return info_dict
@@ -963,6 +1232,12 @@ class DownloaderProcessor:
                 (1, "🚀 [TẢI TIKTOK HD] Đang tải nhanh (1 luồng sạch, chống bóp IP)..."),
                 (1, "🛡️ [TẢI TIKTOK HD] Thử lại lần 2 sau khi nhả kết nối..."),
             ]
+        elif fast_chop:
+            attempts = [
+                (6, "📥 [Băm Nhanh] Tải HD, tối đa 6 phân mảnh song song nếu nguồn hỗ trợ..."),
+                (1, "🔄 [Băm Nhanh] Thử lại theo cách tải thông thường..."),
+                (1, "🔄 [Băm Nhanh] Thử lại lần cuối theo cách tải thông thường..."),
+            ]
         else:
             attempts = [
                 (16, "🚀 [TẢI HD] Đang khởi chạy 16 luồng song song (Tốc độ tối đa)..."),
@@ -972,15 +1247,12 @@ class DownloaderProcessor:
 
         success = False
         for attempt_i, (threads, log_msg) in enumerate(attempts, start=1):
+            if check_cancelled:
+                check_cancelled()
             if is_tiktok and attempt_i > 1:
                 time.sleep(3.0)
             info(log_msg)
             try:
-                try:
-                    os.remove(dest_path)
-                except OSError:
-                    pass
-                
                 attempt_opts = dict(opts)
                 if threads > 1:
                     attempt_opts["concurrent_fragment_downloads"] = threads
@@ -993,8 +1265,14 @@ class DownloaderProcessor:
                 
                 attempt_opts["retries"] = 2 if is_tiktok else 5
                 attempt_opts["fragment_retries"] = 2 if is_tiktok else 5
+                if fast_chop and threads > 1:
+                    attempt_opts["fragment_retries"] = 1
 
-                info_dict = cls._ytdlp_download_to(url, dest_path, attempt_opts)
+                info_dict = cls.ytdlp_fetch(
+                    url, dest_path, attempt_opts,
+                    lambda path: cls.high_res_is_usable(path, allow_540p=is_tiktok),
+                    "⏭️ [NHÁNH 1] Đã có video nguồn hợp lệ — dùng file đã tải.", log_fn=info,
+                )
                 
                 if cls.source_is_usable(dest_path):
                     w, h = cls.probe_video_size(dest_path)
@@ -1009,7 +1287,10 @@ class DownloaderProcessor:
                             pass
                         continue
                     success = True
-                    info(f"✅ Tải thành công mỹ mãn với {threads} luồng! ({w}x{h})")
+                    if fast_chop:
+                        info(f"✅ [Băm Nhanh] Đã tải và kiểm tra video {w}×{h}.")
+                    else:
+                        info(f"✅ Tải thành công mỹ mãn với {threads} luồng! ({w}x{h})")
                     break
                 else:
                     w, h = cls.probe_video_size(dest_path)
@@ -1018,19 +1299,61 @@ class DownloaderProcessor:
                     sz = os.path.getsize(dest_path) if exists else 0
                     last_error = f"File không đạt chuẩn kiểm định (exists={exists}, size={sz}B, {w}x{h}, dur={dur}s)"
                     info(f"⚠️ [KIỂM ĐỊNH] Thử nghiệm {threads} luồng tải xong nhưng {last_error}")
+            except InterruptedError:
+                raise
             except Exception as e:
+                if check_cancelled:
+                    check_cancelled()
+                if cls._is_disk_full(e):
+                    raise OSError(errno.ENOSPC, f"Hết dung lượng ổ đĩa lưu video tại {folder}. Chi tiết: {e}") from e
+                if cls._is_members_only(e):
+                    raise MembersOnlyVideoError(
+                        "Video YouTube chỉ dành cho hội viên kênh. "
+                        "Cookie YouTube hiện tại chưa có quyền xem video này. "
+                        "Cần nạp Cookie YouTube của tài khoản có quyền xem video này. "
+                        f"YouTube trả về {e}"
+                    ) from e
                 last_error = str(e)
-                info(f"⚠️ Thất bại ở cấu hình {threads} luồng (Đang chuyển cấp dự phòng...): {e}")
+                if fast_chop:
+                    info(f"⚠️ [Băm Nhanh] Lần tải {attempt_i} gặp lỗi: {e}")
+                else:
+                    info(f"⚠️ Thất bại ở cấu hình {threads} luồng (Đang chuyển cấp dự phòng...): {e}")
                 if "Sign in to confirm your age" in str(e):
                     info("💡 [GỢI Ý] Video này bị giới hạn độ tuổi (18+) của YouTube. Vui lòng bấm nút [🍪 Cookie YouTube] trên thanh tiêu đề để nạp file cookies.txt!")
 
         if not success:
-            raise RuntimeError(f"❌ Cả 3 lần thử tải video chính đều không đạt chuẩn 1080p! Chi tiết: {last_error}")
+            raise RuntimeError(f"Không tải hoặc ghép được video nguồn sau {len(attempts)} lần thử. Chi tiết: {last_error}")
 
         if not info_dict.get("duration"):
             info_dict["duration"] = cls.probe_duration_sec(dest_path)
+        was_skipped = bool(info_dict.get("_skipped"))
         info_dict["_skipped"] = False
+        if preserve_original_language:
+            if was_skipped:
+                cached = cls._read_source_metadata(dest_path, url)
+                info_dict = {**cached, **info_dict}
+                info_dict.setdefault("_audio_language", "")
+            else:
+                info_dict["_audio_language"] = cls._selected_audio_language(info_dict)
+                try:
+                    from core.config_manager import atomic_write_json
 
+                    source = Path(dest_path)
+                    stat = source.stat()
+                    atomic_write_json(source.with_suffix(".source.json"), {
+                        "preserve_original_language": True,
+                        "source_url": url,
+                        "size": stat.st_size,
+                        "mtime_ns": stat.st_mtime_ns,
+                        "title": str(info_dict.get("title") or ""),
+                        "duration": float(info_dict.get("duration") or 0),
+                        "language": info_dict["_audio_language"],
+                        "format_id": cls._chosen_format_label(info_dict),
+                    })
+                except (OSError, ValueError, TypeError) as exc:
+                    info(f"⚠️ [NGÔN NGỮ NGUỒN] Lưu thông tin video gặp lỗi: {exc}")
+
+        notify_metadata(info_dict)
         w, h, fmt_label = cls._log_high_result(dest_path, info_dict)
         info(f"📊 [NHÁNH 1] Hoàn tất — Định dạng: {fmt_label} → {w}×{h}")
         info_dict["_high_ok"] = True
@@ -1295,7 +1618,7 @@ class DownloaderProcessor:
         info = log_fn or logger.info
         folder = os.path.dirname(dest_path) or "."
         os.makedirs(folder, exist_ok=True)
-        cls.cleanup_ytdlp_resume_junk(folder, log_fn=info)
+        cls.cleanup_ytdlp_resume_junk(folder, log_fn=info, target_path=dest_path)
 
         def _ok(path=None):
             return cls.low_res_is_usable(path or dest_path, expected_duration)
@@ -1309,7 +1632,7 @@ class DownloaderProcessor:
         info("⏳ Đang tải bản video low-res 360p đa luồng cho OpenCV/Timesub...")
         try:
             base_low_opts = {
-                "outtmpl": os.path.join(folder, "source_video_low.%(ext)s"),
+                "outtmpl": os.path.splitext(dest_path)[0] + ".%(ext)s",
                 "format": LOW_RES_FORMAT,
                 "merge_output_format": "mp4",
                 "noplaylist": True,
@@ -1331,11 +1654,6 @@ class DownloaderProcessor:
             for threads, log_msg in low_attempts:
                 info(log_msg)
                 try:
-                    try:
-                        os.remove(dest_path)
-                    except OSError:
-                        pass
-
                     attempt_opts = dict(base_low_opts)
                     if threads > 1:
                         attempt_opts["concurrent_fragment_downloads"] = threads
@@ -1345,12 +1663,20 @@ class DownloaderProcessor:
                     attempt_opts["retries"] = 5
                     attempt_opts["fragment_retries"] = 5
 
-                    low_info = cls._ytdlp_download_to(url, dest_path, attempt_opts)
+                    low_info = cls.ytdlp_fetch(
+                        url, dest_path, attempt_opts, _ok,
+                        "⏭️ [NHÁNH 1] Đã có video low-res hợp lệ — dùng file đã tải.", log_fn=info,
+                    )
                     if _ok():
                         success_low = True
                         info(f"✅ Tải low-res thành công mỹ mãn với {threads} luồng!")
                         break
                 except Exception as e:
+                    if cls._is_disk_full(e):
+                        raise OSError(errno.ENOSPC, f"Hết dung lượng ổ đĩa lưu video tại {folder}. Chi tiết: {e}") from e
+                    if cls._is_members_only(e):
+                        info("🔒 [TẢI LOW] Video chỉ dành cho hội viên kênh. Dừng tải trực tiếp bản 360p.")
+                        break
                     info(f"⚠️ Low-res thất bại ở {threads} luồng: {e}")
 
             if success_low and _ok():
@@ -1363,6 +1689,8 @@ class DownloaderProcessor:
                 )
                 return dest_path
         except Exception as e:
+            if cls._is_disk_full(e):
+                raise
             logger.warning(f"⚠️ Không tải được low-res qua yt-dlp ({e}). Đang chuyển sang render FFmpeg dự phòng...")
 
         if source_video and os.path.exists(source_video):

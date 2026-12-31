@@ -1,17 +1,29 @@
 # Dùng nhiều model với một API Key
 
-## Thêm Astra vào Xingchi đang có
+## Dùng XingchiAPI tự động
+
+Nếu đã có cả Astra và Sol, chọn **XingchiAPI · Tự động** rồi bấm **Test AI** để xem model nào đang hoạt động. Tool gộp các model dùng cùng Web URL và API Key. Cấu hình cũ chọn Sol hoặc Astra đều vào cùng mục này.
+
+Để thêm model cho key đang có, làm theo các bước sau.
 
 1. Mở lại tool, vào **API / Model**, chọn Xingchi và bấm **Cập nhật model → Lấy danh sách model**.
 2. Giữ dấu tích ở `gpt-6.1-sol` và tích thêm `gpt-6.3-astra`. Nếu web không trả danh sách, nhập cả hai tên vào ô **Model**, cách nhau bằng dấu phẩy.
 3. Bấm **Lưu trên máy** để dùng ngay với key hiện có. Model bổ sung chỉ dùng trên máy này khi dòng API tương ứng còn hoạt động. Muốn chia sẻ cho các máy khác, dùng **Lưu lên Sheet** sau khi thiết lập bên dưới.
-4. Chọn **Xingchi · gpt-6.3-astra** trong danh sách nếu muốn ưu tiên Astra. Bấm **Test AI** để thử riêng lựa chọn đó.
+4. Chọn **XingchiAPI · Tự động**. Di chuột lên mục này để xem thứ tự ưu tiên.
+
+Mỗi video, tool thử `gpt-6.3-astra` trước. Nếu Astra gặp lỗi, tool thử `gpt-6.1-sol`. Nếu Astra chỉ đọc được chữ, tool có thể dùng Astra cho chữ và Sol cho ảnh. Nhật ký ghi rõ model cho từng phần **TEXT** và **VISION**.
 
 ## Thêm API mới
 
-Chọn **Thêm API**, điền **Tên**, **API Key**, **Web URL** và **Model**. Có thể tích nhiều model hoặc nhập tay. **Lưu lên Sheet** ghi một dòng cho key này, ví dụ ô `model` chứa `gpt-6.1-sol, gpt-6.3-astra`. Mỗi model xuất hiện riêng trên GUI. **Cập nhật model** chỉ sửa ô model của dòng đã chọn. Nếu đã triển khai bản cũ, cần cập nhật mã và triển khai phiên bản mới ở bước 3 và 5.
+Chọn **Thêm API**, điền **Tên**, **API Key**, **Web URL** và **Model**. Có thể tích nhiều model hoặc nhập tay. **Lưu lên Sheet** ghi một dòng cho key này, ví dụ ô `model` chứa `gpt-6.1-sol, gpt-6.3-astra`. Các API khác XingchiAPI hiển thị từng model riêng. **Cập nhật model** chỉ sửa ô model của dòng đã chọn. Nếu đã triển khai bản cũ, cần cập nhật mã và triển khai phiên bản mới ở bước 3 và 5.
 
-Mỗi video bắt đầu bằng AI đã chọn. Khi API lỗi, tool thử các model cùng key trên cùng web, rồi key khác cùng web, API khác và cuối cùng là AGY. Nếu chọn AGY, tool thử AGY trước, sau đó mới đến API đã chọn. Bật **Strict** để dừng khi lựa chọn đầu tiên lỗi.
+Mỗi video bắt đầu bằng AI đã chọn. Khi API lỗi, tool thử các model cùng key trên cùng web, rồi key khác cùng web, API khác và cuối cùng là AGY. Nếu chọn AGY, tool thử AGY trước, sau đó mới đến API đã chọn. Bật **Strict** để giới hạn trong lựa chọn hiện tại. Với XingchiAPI, tool vẫn thử các model cùng URL và key rồi dừng nếu cả nhóm gặp lỗi.
+
+## Thời gian chờ khi phân tích video
+
+Khi phân tích chữ (TEXT) hoặc hình (VISION), tool chờ tối đa **10 phút liên tiếp không nhận dữ liệu**. Khi AI bắt đầu gửi kết quả, mỗi phần dữ liệu mới sẽ tính lại khoảng chờ. Tool tiếp tục ngay khi nhận đủ câu trả lời. Nhật ký báo thời gian đã chờ mỗi phút mà không gửi lại yêu cầu.
+
+Bước kiểm tra đầu bài chỉ gửi một câu ngắn hoặc ảnh mẫu, với thời gian chờ đọc tối đa 30 giây mỗi lần. Khi gửi yêu cầu phân tích, thời gian kết nối và gửi dữ liệu là 15 giây cho chữ và 45 giây cho hình. Nếu máy chủ từ chối yêu cầu hoặc tự ngắt sớm, hãy xem mã HTTP hoặc thông báo kết nối trong nhật ký.
 
 ## Bật ghi API vào Google Sheet
 

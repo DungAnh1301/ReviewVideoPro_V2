@@ -296,7 +296,7 @@ class DocumentaryPlanner:
             "  2) `narrator` (VOICEOVER + smooth B-Roll, 18–32 seconds each): unhurried, engaging human documentary "
             "storytelling that builds full context, explains the stakes, and smoothly bridges into the next real scene.\n\n"
             "STRICT RULES:\n"
-            f"- Language for narrator lines: **{target_language}**.\n"
+            f"- Write each narrator line in {target_language}. Write the editing reasons in English.\n"
             f"- Build ONLY {num_pairs * 2} blocks total ({num_pairs} chapters: 1 short 4–7s Cold Open `soundbite` FIRST, then "
             "`narrator` (20-30s) -> `soundbite` (12-20s) -> `narrator` (20-30s) -> `soundbite` (12-20s)... ending on the real payoff).\n"
             f"- Each `narrator` block should be ~{words_per_narr} words (calm, natural, entertaining human storytelling; "
@@ -317,7 +317,6 @@ class DocumentaryPlanner:
             + ("\n".join(cue_lines[:65]) if cue_lines else "(Mostly visual/action audio — pick dramatic sound/action moments from scene groups)")
             + "\n\nOUTPUT JSON SCHEMA:\n"
             "{\n"
-            '  "title_hint": "short curiosity question about the story?",\n'
             '  "blocks": [\n'
             '    {"type": "soundbite", "src_start": 42.0, "src_end": 48.0, "reason": "cold open hook"},\n'
             '    {"type": "narrator", "narration": "...", "broll_shot_ids": ["S001", "S004", "S007"]},\n'
@@ -327,7 +326,6 @@ class DocumentaryPlanner:
         )
 
         raw_blocks: list[dict[str, Any]] = []
-        title_hint = ""
         try:
             raw = self.llm.ask_json(
                 system_prompt=sys_prompt,
@@ -336,7 +334,6 @@ class DocumentaryPlanner:
                 prefer_tier="high",
             )
             if isinstance(raw, dict):
-                title_hint = str(raw.get("title_hint") or "").strip()
                 if isinstance(raw.get("blocks"), list):
                     raw_blocks = [b for b in raw["blocks"] if isinstance(b, dict)]
         except Exception as exc:
@@ -359,7 +356,6 @@ class DocumentaryPlanner:
 
         plan_obj = {
             "mode": "documentary_50_50",
-            "title_hint": title_hint,
             "target_duration_sec": round(eff_target, 2),
             "narration_ratio": narr_ratio,
             "soundbite_count": sb_cnt,

@@ -38,6 +38,7 @@ from review_engine.creative_styles import (
     resolve_creative_mode,
 )
 from review_engine.llm_client import LLMClient
+from review_engine.review_features import analysis_enabled
 
 logger = logging.getLogger("AdaptiveStoryteller")
 
@@ -46,6 +47,22 @@ WORDS_PER_SEC = {
     "en": 2.75,
     "ja": 4.5,
     "ko": 3.2,
+}
+
+# Spoken only if removing production notes leaves an entire beat without narration.
+_SCENE_BRIDGE = {
+    "vi": "Rồi khung cảnh thay đổi.",
+    "en": "Then the scene shifts.",
+    "ja": "ここで場面が変わります。",
+    "ko": "이제 장면이 바뀝니다.",
+    "zh": "这时，画面一转。",
+    "es": "Entonces cambia la escena.",
+    "fr": "Puis la scène change.",
+    "de": "Dann wechselt die Szene.",
+    "pt": "Então a cena muda.",
+    "ru": "Затем сцена меняется.",
+    "th": "จากนั้นฉากก็เปลี่ยนไป",
+    "id": "Lalu adegannya berganti.",
 }
 
 
@@ -110,7 +127,7 @@ class AdaptiveStorytellerAI:
         comprehension: dict[str, Any],
         shot_catalog: dict[str, Any],
         target_duration_sec: float = 240.0,
-        language: str = "vi",
+        language: str = "en",
         user_angle_hint: str = "",
         allow_original_inserts: bool = True,
         max_original_inserts: int = 3,
@@ -257,6 +274,28 @@ class AdaptiveStorytellerAI:
             eff_allow_inserts = False
         history = variant_history or []
 
+        if analysis_enabled('review') and 'overview_shot_ids' in comprehension:
+            from review_engine.review_evidence import ReviewMismatch, write_and_check
+
+            logger.info('🎬 Review AI · Soạn lời và chọn cảnh cùng lúc, sau đó duyệt từng cặp trước khi khóa.')
+            editorial_plan, checked = write_and_check(
+                self.llm, job_path, comprehension, shot_catalog, mode=narrative_mode, creative=creative_mode,
+                target_words=target_words, target_sec=eff_target, language=language, hint=user_angle_hint,
+                voices=available_voices, history=history, run_index=run_index, pacing=pacing_preset,
+                max_quality=max_quality_ai, max_inserts=max_original_inserts if eff_allow_inserts else 0,
+            )
+            frozen = freeze_visual_plan(checked, editorial_plan, shot_catalog, narrative_mode, comprehension)
+            script = self._sanitize_script(
+                checked, editorial_plan, shot_catalog, comprehension, narrative_mode, eff_allow_inserts,
+                max_original_inserts, hook_mode, hook_duration_sec, srt_cues, language,
+            )
+            if (validate_hook_lock(script['beats'], frozen.hook_lock) or
+                    [tuple(b['shot_ids']) for b in script['beats']] != [b.shot_ids for b in frozen.beats]):
+                raise ReviewMismatch('Kế hoạch hình đã đổi sau khi duyệt. Cần kiểm tra lại.')
+            atomic_write_json(plan_file, editorial_plan)
+            atomic_write_json(script_file, script)
+            return {'editorial_plan': editorial_plan, 'script': script}
+
         # --- PASS 2: EDITORIAL STRATEGIST (HIGH/MAX TIER — short & creative, guaranteed distinct per run) ---
         p2_tier = "max" if max_quality_ai else "high"
         logger.info("🧠 [Pass 2 - %s | Bản #%d] Bộ óc Biên tập viên đang sáng tạo góc nhìn MỚI (mode=%s, creative=%s, pacing=%s)...", p2_tier.upper(), run_index, narrative_mode, creative_mode, pacing_preset)
@@ -333,9 +372,9 @@ class AdaptiveStorytellerAI:
                         req_list[:4],
                     )
                     hook_retry_warning = (
-                        f"LẦN TRƯỚC BẠN ĐÃ VI PHẠM HOOKLOCK: Beat 1 dùng {b1_sids} thay vì Hook đã chốt {req_list[:4]}! "
-                        f"LẦN NÀY BẮT BUỘC BEAT 1 PHẢI chọn shot từ danh sách cao trào {req_list[:4]} "
-                        f"và viết lời giật tít (flash-forward) đúng về cảnh cao trào đó, RỒI MỚI quay về diễn biến chính từ Beat 2/3!"
+                        f"The previous opening violated HookLock. Beat 1 used {b1_sids}. "
+                        f"Choose shots from {req_list[:4]} for beat 1 and write a compelling flash-forward "
+                        "about that exact moment. Return to the main story in beat 2 or 3."
                     )
                     continue
             break
@@ -388,6 +427,9 @@ class AdaptiveStorytellerAI:
                 creative_mode=creative_mode,
             )
 
+        # Only the checked Review branch above may issue evidence metadata.
+        if analysis_enabled('review'):
+            final_script.pop('review_checked', None)
         final_script = self._sanitize_script(
             script=final_script,
             editorial_plan=editorial_plan,
@@ -399,6 +441,7 @@ class AdaptiveStorytellerAI:
             hook_mode=hook_mode,
             hook_duration_sec=hook_duration_sec,
             srt_cues=srt_cues or [],
+            language=language,
         )
         if frozen_visual_plan is not None:
             post_hook_errs = validate_hook_lock(final_script.get("beats") or [], frozen_visual_plan.hook_lock)
@@ -516,40 +559,48 @@ class AdaptiveStorytellerAI:
             briefs = comprehension.get("per_source_brief") or []
             c_budget = (comprehension.get("compilation_budget") or {}).get("per_source") or {}
             extra_mode_block = (
-                "\n📋 BẢN SẮC TỪNG CLIP (`per_source_brief` — dùng chi tiết riêng này để KHÔNG lặp khuôn):\n"
+                "\nPer-source briefs (per_source_brief). Use each clip's distinctive details to avoid repetition.\n"
                 f"{json.dumps(briefs, ensure_ascii=False)}\n"
-                "📏 TRẦN NGÂN SÁCH HÌNH THẬT TỪNG CLIP (ĐÂY LÀ TRẦN TỐI ĐA, KHÔNG ÉP TIÊU HẾT!):\n"
+                "Available footage by source. These budgets are ceilings. You may use less.\n"
                 f"{json.dumps(c_budget, ensure_ascii=False)}\n"
-                "- Thiết kế 1 `compilation_spine` (sợi dây liên kết chung cho cả bộ clip) và gán cho mỗi `Vk` 1 `unique_contribution` KHÁC NHAU (bỏ thẳng các giai đoạn chuẩn bị/soi gương lặp lại!).\n"
+                "- Design a compilation_spine connecting all clips. Give each Vk a different unique_contribution. "
+                "Skip repeated preparation and mirror checks.\n"
             )
         elif narrative_mode == "non_linear":
             nsub_type = str(profile.get("nosub_subtype") or "highlight_showcase").strip().lower()
             if nsub_type == "process_transformation":
                 extra_mode_block = (
-                    "\n🎨 NHÁNH BIẾN HÌNH / QUY TRÌNH (`process_transformation`):\n"
-                    "- Beat 1: Hook bằng cảnh thành phẩm/cao trào mãn nhãn nhất.\n"
-                    "- Beat 2 (TỐI ĐA 1 BEAT): Cảnh Before / phác thảo ban đầu siêu gọn tạo tương phản.\n"
-                    "- Các Beat tiếp theo: ĐI XUÔI THỜI GIAN qua đúng các mốc khó/đẹp/phản ứng KHÁC BIỆT NHAU → kết bằng màn lột xác thành phẩm (bỏ sạch nhật ký thao tác lặp đi lặp lại!).\n"
+                    "\nProcess or transformation (process_transformation)\n"
+                    "- Open beat 1 with the strongest image of the result or the climax.\n"
+                    "- Use at most one beat for the initial state or sketch in beat 2 to establish contrast.\n"
+                    "- Then move forward through distinct challenges, striking changes and reactions. "
+                    "Finish with the transformation and omit repetitive steps.\n"
                 )
             else:
                 extra_mode_block = (
-                    "\n⚡ NHÁNH HIGHLIGHT THUẦN (`highlight_showcase`): Đi THẲNG vào các pha đắt giá nhất, cắt sạch đoạn rườm rà!\n"
+                    "\nHighlights (highlight_showcase). Go straight to the best moments and remove filler.\n"
                 )
         else:
             extra_mode_block = (
-                "\n⏱️ LUẬT SETUP TỐI ĐA 1 BEAT (CHẾ ĐỘ CÓ SUB):\n"
-                "- Beat 1 (hoặc 1–2): Hook cao trào đắt giá nhất.\n"
-                "- TỐI ĐA 1 BEAT kế tiếp (~4–6 giây): Giới thiệu siêu gọn bối cảnh đủ hiểu chuyện gì sắp xảy ra (cắt sạch đoạn chào hỏi/giới thiệu rông dài đầu video gốc!).\n"
-                "- Ngay từ Beat sau đó: Vào THẲNG biến cố / nội dung chính theo đúng trình tự thời gian đến kết thúc!\n"
+                "\nSubtitled story. Use at most one setup beat.\n"
+                "- Open with the strongest moment in beat 1 or beats 1-2.\n"
+                "- Spend at most one more beat (about 4-6 seconds) on essential context. Skip greetings "
+                "and long introductions.\n"
+                "- Start the main event in the next beat and follow it chronologically to the end.\n"
             )
 
         story_bible = comprehension.get("story_bible") if isinstance(comprehension.get("story_bible"), dict) else {}
         story_arch = str(story_bible.get("story_archetype") or profile.get("story_archetype") or "").strip().lower()
         archetype_guidance = {
-            "action_drama": "THỂ LOẠI HÀNH ĐỘNG / DRAMA ĐỜI THỰC: Dựng mạch theo diễn biến xung đột thật từ thoại & hành động, giữ nhịp tò mò sắc bén — CẤM tả cử chỉ tay chân kiểu camera an ninh.",
-            "storytelling_doc": "THỂ LOẠI KỂ CHUYỆN / TÀI LIỆU: Dựng mạch theo hành trình nhân vật, chi tiết đắt giá và chuyển biến cảm xúc từ lời kể gốc — hình ảnh làm điểm nhấn.",
-            "explainer_guide": "THỂ LOẠI GIỚI THIỆU / GIẢI THÍCH KIẾN THỨC: Dựng mạch theo câu hỏi tò mò → sự thật/ý chính bất ngờ → ví dụ/bằng chứng → đúc kết giá trị — KHÔNG ép thành drama cãi vã, KHÔNG tả người ngồi nói trước camera!",
-            "commentary_review": "THỂ LOẠI BÌNH LUẬN / PHÂN TÍCH / REVIEW: Dựng mạch theo quan điểm trung tâm, lập luận sắc sảo và dẫn chứng nổi bật của người nói — giữ góc nhìn cá nhân có chiều sâu.",
+            "action_drama": ("Action or real-life drama. Follow the actual conflict in the dialogue and action. "
+                             "Sustain curiosity without listing every gesture."),
+            "storytelling_doc": ("Documentary. Follow the subject's journey, telling details and emotional changes "
+                                 "in the original account. Use visuals to emphasize key moments."),
+            "explainer_guide": ("Explainer. Start with a question, present a surprising fact or insight, show "
+                                "evidence or examples and draw a practical conclusion. Avoid manufactured conflict "
+                                "and descriptions of the speaker sitting in front of a camera."),
+            "commentary_review": ("Commentary or review. Follow the speaker's central view, strongest arguments "
+                                  "and examples. Preserve the depth of their perspective."),
         }.get(story_arch, "")
         bible_block = ""
         if story_bible:
@@ -560,33 +611,33 @@ class AdaptiveStorytellerAI:
                 "story_chapters": (story_bible.get("story_chapters") or [])[:12],
                 "key_quotes": (story_bible.get("key_quotes") or [])[:8],
             }
-            bible_block = f"\n📖 STORY BIBLE (PASS 0.5 — BẢN ĐỒ CÂU CHUYỆN & THOẠI GỐC):\n{json.dumps(bible_compact, ensure_ascii=False)}\n"
+            bible_block = f"\nStory bible from pass 0.5, including original dialogue\n{json.dumps(bible_compact, ensure_ascii=False)}\n"
 
         if narrative_mode == "multi_compilation":
             mode_rule = (
-                "CHẾ ĐỘ TỔNG HỢP NHIỀU LINK (MULTI-COMPILATION — LỌC ĐOẠN CHÁN, GIỮ LIỀN KHỐI CẢNH HAY): "
-                "Đi tuần tự đúng thứ tự V1 → V2 → ... → Vn (CHỈ Link #1 làm Hook chính và cho Link #1 thời lượng nhỉnh hơn một chút ~1.5x so với mỗi link phụ). "
-                "Trong MỖI video Vk: CHỈ cắt bỏ đoạn đầu NẾU là chào hỏi/chuẩn bị nhàm chán — **NẾU mở đầu clip ngắn đã có cảnh Hook hay/táo bạo sẵn thì GIỮ LẠI DÙNG LUÔN!** "
-                "DỒN 60–75% THỜI LƯỢNG cho ĐÚNG KHỐI HAY NHẤT (`climax: true` / `tier: S`) bằng cách giữ liền mạch 2–4 shot kế tiếp nhau, "
-                "rồi chốt gọn 1 nhịp ngắn cho phản ứng/kết quả. TUYỆT ĐỐI KHÔNG đảo ngược thời gian trong từng video!"
+                "Multi-source compilation. Follow V1, V2, through Vn in order. Only V1 supplies the main hook. "
+                "Give V1 about 1.5 times the duration of each later source. In each Vk, skip dull greetings and "
+                "preparation but retain an engaging opening, especially in short clips. Allocate 60-75% of each "
+                "clip's time to its strongest sequence (climax true or tier S). Keep 2-4 consecutive shots together, "
+                "then briefly show the reaction or outcome. Never reverse time within a source."
             )
         elif narrative_mode == "non_linear":
             mode_rule = (
-                "VIDEO KHÔNG SUB / SUB RỜI RẠC — TUYỂN CHỌN CẢNH HAY NHẤT (NON-LINEAR): "
-                "TUYỆT ĐỐI KHÔNG kể lê thê theo phần mở đầu nhàm chán của video gốc! Hãy NHẶT CÁC KHỐI CẢNH MÃN NHÃN NHẤT (`tier: S/A`), "
-                "giữ liền khối ở những pha hành động/thao tác hay (đẩy cảnh đỉnh nhất lên mở đầu), và BỎ SẠCH quảng cáo, logo, intro/outro, cảnh chờ!"
+                "Nonlinear highlights with missing or sparse subtitles. Pick the best tier S and A sequences. "
+                "Open with the strongest moment, keep important actions intact, and skip ads, logos, intros, "
+                "outros and waiting. Avoid retelling the source's slow introduction."
             )
         else:
             mode_rule = (
-                "VIDEO CÓ SUB & CỐT TRUYỆN (CHRONOLOGICAL — REVIEW PHIM): "
-                "Mở đầu bằng 1–2 cảnh cao trào nhất để giật tít (Hook), bỏ phần chào hỏi rườm rà, rồi dẫn dắt XUÔI THỜI GIAN theo đúng mạch cốt truyện & sub gốc!"
+                "Chronological subtitled story. Open with one or two of the strongest shots, omit greetings "
+                "and then follow the actual plot and subtitles in chronological order."
             )
 
         voice_block = ""
         if available_voices:
             v_list = [{"id": v["id"], "name": v.get("name", "")} for v in available_voices[:40]]
             voice_block = (
-                "\nDANH SÁCH GIỌNG ĐỌC CAPCUT KHẢ DỤNG (Hãy chọn 1 `recommended_voice_id` hợp TREND & CHỦ ĐỀ video này nhất):\n"
+                "\nAvailable CapCut voices. Select one recommended_voice_id that best fits the topic and style.\n"
                 f"{json.dumps(v_list, ensure_ascii=False)}\n"
             )
 
@@ -595,7 +646,6 @@ class AdaptiveStorytellerAI:
             prev_summary = [
                 {
                     "run": h.get("run_index"),
-                    "title": h.get("title"),
                     "angle": h.get("angle"),
                     "structure": h.get("structure"),
                     "opening": h.get("opening"),
@@ -603,27 +653,28 @@ class AdaptiveStorytellerAI:
                 for h in variant_history[-5:]
             ]
             history_block = (
-                f"\n⚠️ QUAN TRỌNG — ĐÂY LÀ PHIÊN BẢN THỨ #{run_index} TỪ CÙNG 1 VIDEO GỐC!\n"
-                f"CÁC PHIÊN BẢN TRƯỚC ĐÃ LÀM (CẤM LẶP LẠI):\n{json.dumps(prev_summary, ensure_ascii=False, indent=2)}\n"
-                "BẮT BUỘC PHẢI TẠO RA 1 CLIP KHÁC HẲN: đổi hoàn toàn góc nhìn (angle), đổi cấu trúc dẫn dắt, "
-                "đổi giọng điệu/persona, đổi cảnh Hook mở đầu và đổi cách đặt tiêu đề!\n"
+                f"\nThis is version {run_index} of the same source. Avoid repeating these earlier versions.\n"
+                f"{json.dumps(prev_summary, ensure_ascii=False, indent=2)}\n"
+                "Give this version a distinct angle, structure, voice and opening shot.\n"
             )
 
-        rec_tone = str(profile.get("recommended_tone") or "giải trí, cuốn hút, gần gũi").strip()
+        rec_tone = str(profile.get("recommended_tone") or "entertaining, engaging, conversational").strip()
         humor_ok = (creative_mode != "serious_narrative")
         humor_note = (
-            "Ưu tiên tính GIẢI TRÍ CAO & DUYÊN DÁNG BÁM SÁT HÌNH ẢNH: bắt trúng chi tiết trớ trêu, biểu cảm buồn cười hoặc pha xử lý bất ngờ NGAY TRÊN MÀN HÌNH để thả câu bình luận sắc, vui, tự nhiên như người bạn có khiếu kể chuyện ngồi xem chung — "
-            "TUYỆT ĐỐI KHÔNG nhạt nhẽo kiểu đọc tóm tắt, cũng KHÔNG bịa chuyện lan man ngoài khung hình (ghế sofa chỗ khác, chuyện quán ăn nơi khác...) và KHÔNG gồng rặn trò đùa máy móc!"
+            "Find the irony, funny expression or unexpected move on screen and offer a witty observation "
+            "like a friend watching with the audience. Avoid flat summaries, forced jokes and unrelated "
+            "off-screen stories such as moving a sofa or visiting a restaurant."
             if humor_ok
-            else "Giữ nhịp kể lôi cuốn, giàu cảm xúc, tôn trọng sắc thái thật của chủ đề — tuyệt đối không đùa cợt phản cảm hay chế chuyện hài nhưng vẫn cuốn hút, không khô khan."
+            else "Keep the story engaging and emotionally precise. Respect the subject's actual tone. "
+                 "Avoid inappropriate jokes, invented comedy and dry exposition."
         )
         tone_rule = (
-            f"🎬 GIỌNG BIÊN TẬP VIÊN NGƯỜI THẬT (Bám sát chất video: `{rec_tone}`): "
-            "Viết như **một creator kể chuyện có duyên ngoài đời thật** — năng lượng tươi, mạch kể cực cuốn, có cảm xúc thật để người xem không bị chán. "
+            f"Match the source's tone ({rec_tone}). Sound like an engaging storyteller with genuine emotion. "
             f"{humor_note} "
-            "CẤM gồng hài công nghiệp (không lặp mấy câu cửa miệng sáo kiểu 'Sure, bro', 'Priorities, I guess', 'mượt như Oscar'), "
-            "CẤM giọng đọc báo/luật sư (*the practitioner*, *doesn't establish*, *no confirmation here*), "
-            "và CẤM dấu vân tay văn AI (gạch ngang dài `—`, 'Not just X, it's Y', 'One second X, next second Y', 'Plot twist:', 'Little did they know', 'Không ai ngờ rằng')!"
+            "Avoid stock jokes like 'Sure, bro', 'Priorities, I guess' or 'Oscar-worthy', and legalistic or "
+            "newsreader language like 'the practitioner', 'doesn't establish' or 'no confirmation here'. "
+            "Avoid em dashes and formulas such as 'Not just X, it's Y', 'One second X, next second Y', "
+            "'Plot twist', 'Little did they know' and 'Nobody expected this'."
         )
 
         # Rotate peak hook candidates across re-runs so even silent/non-linear videos get a FRESH opening on run #2/#3!
@@ -641,16 +692,22 @@ class AdaptiveStorytellerAI:
             comprehension=comprehension,
         )
         sys_p = (
-            "Bạn là Tổng biên tập YouTube/TikTok triệu view — áp dụng TƯ DUY KỂ CHUYỆN TỰ NHIÊN (KHÔNG ép cứng khuôn giây hay 1 motip duy nhất).\n"
-            "TƯ DUY CỐT LÕI:\n"
-            "1. KHÓA CHẶT ĐOẠN ĐẦU (CHỐNG BỊ NEXT NGAY): Thay vì chỉ đưa 1 cảnh Hook rồi tụt xuống kể lê thê đoạn mở đầu/chuẩn bị dài dòng của video gốc, "
-            "hãy chọn 1 khoảnh khắc TEASE (2.5–4s ngay trước cao trào, không spoil kết quả) để mở đầu cuốn hút, "
-            "rồi chỉ lướt qua bối cảnh trong ĐÚNG 1 đoạn siêu gọn (bỏ sạch cảnh đi bộ ra sân, chào hỏi, chuẩn bị rườm rà) để vào thẳng diễn biến chính!\n"
-            "2. BIẾN HIGHLIGHT THÀNH CÂU CHUYỆN NHÂN–QUẢ: Lập sẵn 5 mốc truyện (Mở đầu cao trào → Nguyên nhân siêu gọn → Trở ngại → Bước ngoặt → Kết quả/Cú lật giải đáp câu hỏi đầu video).\n"
+            "You are the lead editor for YouTube and TikTok. Choose a structure and pace suited to this story.\n"
+            "1. Open with a 2.5-4 second glimpse just before the climax. Keep the outcome a surprise. "
+            "Give only one short passage of context and then begin the main action. Skip long introductions, "
+            "walks onto the field, greetings and preparation.\n"
+            "2. Plan five connected story milestones. Start with the hook question, give a brief cause or "
+            "setup, introduce an obstacle, reach a turning point and end with the result or reversal that "
+            "answers the opening question.\n"
             f"3. {tone_rule} "
-            "CẤM giọng đọc báo máy móc, thuật ngữ hàn lâm (hypertonicity, postural compensation, cervicothoracic, myofascial, axial traction) và từ sáo rỗng AI (unstoppable titan, obliterating, relentless, agonizing, deafening, demolition force, testament, delve, masterpiece).\n"
-            f"{creative_p2_block}"
-            "KHÔNG lặp lại ý tưởng hay cảnh mở đầu của phiên bản cũ. Chỉ trả về JSON hợp lệ."
+            "Avoid stiff reporting, technical jargon (hypertonicity, postural compensation, cervicothoracic, "
+            "myofascial, axial traction) and stock hype (unstoppable titan, obliterating, relentless, agonizing, "
+            "deafening, demolition force, testament, delve, masterpiece).\n"
+            f"{creative_p2_block}\n"
+            "Choose a fresh premise and opening shot. Write hook_candidates, best_hook_line "
+            "and any audience-facing nicknames or quoted phrases in the target language. Write the editorial "
+            "analysis, planning fields and explanations in English. Preserve source names, quotations, IDs and "
+            "enum values. Return only valid JSON."
         )
         min_sec = max(25.0, target_duration_sec * 0.80)
         max_sec = target_duration_sec * 1.20
@@ -662,68 +719,75 @@ class AdaptiveStorytellerAI:
             src_list = multi_src.get("sources") or []
             order_chain = " → ".join(f"V{i+1}" for i in range(len(src_list)))
             multi_block = (
-                f"\n🎬 CHẾ ĐỘ TỔNG HỢP NHIỀU VIDEO ({len(src_list)} NGUỒN CÙNG CHỦ ĐỀ — {order_chain}):\n"
-                f"DANH SÁCH NGUỒN (THEO ĐÚNG THỨ TỰ NGƯỜI DÙNG GỬI): {json.dumps(src_list, ensure_ascii=False)}\n"
-                "- ⭐ LINK ĐẦU TIÊN (`V1`) LÀ LINK HOOK CHÍNH: BẮT BUỘC chọn cảnh Hook mở đầu đắt giá/hút mắt nhất từ **`V1` (`V1_Sxxx`)** cho `hook_shot_ids` và phần mở đầu!\n"
-                f"- 📋 THỨ TỰ REVIEW BẮT BUỘC: Sắp xếp các phần (`sections`) đi ĐÚNG TUẦN TỰ theo thứ tự người dùng gửi link: **{order_chain}** (xong `V1` rồi mới sang `V2`, rồi `V3`... cho đến hết `V{len(src_list)}`, TUYỆT ĐỐI KHÔNG đảo lộn thứ tự link!).\n"
-                "- BẮT BUỘC khai thác công bằng TẤT CẢ các link (KHÔNG bỏ sót link nào!), chắt lọc khoảnh khắc hay nhất của từng link và có câu nối chuyển mượt giữa các video.\n"
-                "- Mã cảnh có tiền tố nguồn (`V1_Sxxx`, `V2_Sxxx`...): Beat đang kể về nguồn nào BẮT BUỘC chọn đúng mã cảnh của nguồn đó!\n"
+                f"\nCompilation of {len(src_list)} related sources in this order ({order_chain}).\n"
+                f"Sources in the user's order\n{json.dumps(src_list, ensure_ascii=False)}\n"
+                "- Select the most compelling opening from V1 (V1_Sxxx) for hook_shot_ids and the opening.\n"
+                f"- Order sections exactly as {order_chain}. Finish each source before moving to the next.\n"
+                "- Cover every source fairly. Select each one's best moment and transition smoothly between clips.\n"
+                "- Each beat must use shot IDs with the prefix of its source (V1_Sxxx, V2_Sxxx and so on).\n"
             )
 
         max_q_angle_note = (
-            "\n🌟 CHẾ ĐỘ CHẤT LƯỢNG TỐI ĐA (MAX QUALITY): Trước khi chốt `angle`, hãy tự phác 3 góc tiếp cận khác hẳn nhau trong `candidate_angles` "
-            "(ví dụ: tâm lý/nỗi sợ vs thực tế, kỹ thuật/tay nghề, cú lật phản ứng), tự chấm điểm độ giữ chân và chọn ĐÚNG góc cuốn hút nhất để triển khai!\n"
+            "\nMaximum quality. Before choosing the angle, sketch three distinct candidate_angles, such as "
+            "expectations versus reality, skill or technique, and a surprising reaction. Score each for "
+            "audience retention and choose the most engaging one.\n"
             if max_quality_ai
             else ""
         )
         usr_p = f"""
-CHẾ ĐỘ: {mode_rule}{multi_block}{extra_mode_block}{max_q_angle_note}{history_block}{voice_block}
+Mode and source order
+{mode_rule}{multi_block}{extra_mode_block}{max_q_angle_note}{history_block}{voice_block}
 {archetype_guidance}{bible_block}
-HỒ SƠ VIDEO: {json.dumps(profile, ensure_ascii=False)}
-⭐ CẢNH ĐỈNH ƯU TIÊN CHO MỞ ĐẦU BẢN #{run_index} (chưa dùng ở bản trước): {fresh_hooks}
-⭐ NHÓM CẢNH ĐẮT GIÁ / CAO TRÀO (TIER S): group_ids={tier_s_ids}
-🔥 NHÓM CẢNH HAY (TIER A): group_ids={tier_a_ids}
-TƯ DUY CHỌN CẢNH: Ưu tiên xoay quanh các cảnh TIER S & TIER A làm xương sống câu chuyện, nhưng được phép giữ các chi tiết bối cảnh gọn gàng (TIER B) khi thật sự cần thiết để cao trào dễ hiểu và có mạch nguyên nhân → hệ quả (bỏ sạch đoạn intro/chuẩn bị dài dòng).
-KHO NHÓM CẢNH ({len(compact_groups)} nhóm): {json.dumps(compact_groups, ensure_ascii=False)}
+Video profile
+{json.dumps(profile, ensure_ascii=False)}
+Preferred opening shots for version {run_index}, favoring unused shots when available
+{fresh_hooks}
+Tier S climax groups {tier_s_ids}
+Tier A groups {tier_a_ids}
+Build the story around tiers S and A. Use brief tier B context only when needed to explain cause and effect.
+Skip long introductions and preparation.
+Available shot groups ({len(compact_groups)})
+{json.dumps(compact_groups, ensure_ascii=False)}
 
-YÊU CẦU: Ngôn ngữ={language} | Thời lượng ƯỚC LƯỢNG khoảng {min_sec:.0f}s–{max_sec:.0f}s (~{min_w}–{max_w} từ, linh hoạt ±20%, KHÔNG ép cứng từng giây — ưu tiên mạch hay và cô đọng, không nhồi chữ thừa!)
-Gợi ý góc nhìn người dùng: {user_angle_hint or "(Tự sáng tạo góc nhìn mới hoàn toàn khác các bản trước)"}
+Target language {language}. Aim for {min_sec:.0f}-{max_sec:.0f} seconds, about {min_w}-{max_w} words.
+Allow 20% flexibility. Favor a clear, concise story and avoid padding to hit an exact duration.
+User's angle preference
+{user_angle_hint or "Develop a fresh angle unlike earlier versions."}
 
-TRẢ VỀ JSON:
+Return a JSON object in this format
 {{
-  "video_title_ideas": ["Tiêu đề cuốn hút 1", "Tiêu đề cuốn hút 2"],
-  "candidate_premises": ["3 tiền đề/ý tưởng kể chuyện KHÁC HẲN NHAU bám chặt 100% bối cảnh & nhân vật ĐANG CÓ TRÊN MÀN HÌNH (CẤM bịa chuyện lan man ở địa điểm khác ngoài khung hình!)"],
-  "chosen_premise": "Tiền đề xuất sắc nhất được chọn (diễn ra ngay tại hiện trường trên hình, leo thang theo từng bước chuyển cảnh thật + cú chốt cuối đắt nhất)",
-  "premise_tag": "2-4 từ khóa ngắn đặt tên tiền đề này để lần sau không lặp lại",
-  "running_gag": "1 chi tiết xuyên suốt (callback) gắn với hình ảnh thật trên màn hình (để rỗng nếu serious_narrative)",
-  "character_nicknames": "Biệt danh đời thường gắn với đặc điểm trên hình của nhân vật (để rỗng nếu serious_narrative)",
-  "chosen_angle": "Góc nhìn độc đáo riêng cho phiên bản #{run_index} này",
-  "compilation_spine": "Nếu là nhiều link: 1 sợi dây liên kết / trục so sánh xuyên suốt cả bộ clip (nếu 1 link thì để rỗng)",
+  "candidate_premises": ["Three distinct premises grounded in the visible setting and people. Avoid unrelated locations."],
+  "chosen_premise": "The strongest premise, developing through real scene changes toward the final payoff",
+  "premise_tag": "Two to four short keywords to distinguish this premise in future runs",
+  "running_gag": "One recurring detail based on the visuals. Leave empty for serious_narrative.",
+  "character_nicknames": "Natural nicknames based on visible traits. Leave empty for serious_narrative.",
+  "chosen_angle": "A distinctive angle for version {run_index}",
+  "compilation_spine": "A theme or point of comparison connecting all sources. Leave empty for a single source.",
   "hook_candidates": [
-    "Phương án Hook 1 (ngắn 3-6 giây, giọng người thật tự nhiên, gây tò mò mạnh ngay trên hook_shot_ids)",
-    "Phương án Hook 2 (góc tò mò/trêu nhẹ khác)",
-    "Phương án Hook 3 (góc trực diện bất ngờ)"
+    "A natural 3-6 second line that sparks curiosity about hook_shot_ids",
+    "Another opening with a different question or a playful angle when appropriate",
+    "A surprising, direct opening"
   ],
-  "best_hook_line": "Chọn ĐÚNG 1 câu Hook hay nhất, tự nhiên nhất trong 3 phương án trên để đóng đinh Beat 1! (CHỈ hứa điều video gốc thực sự trả lời được ở cuối!)",
+  "best_hook_line": "Choose the strongest of the three lines for beat 1. Promise only an answer the footage provides.",
   "story_contract": {{
-    "central_question": "Câu hỏi dẫn dắt chính mà người xem muốn biết — BẮT BUỘC trả lời được bằng diễn biến có thật trong video",
-    "payoff_promise": "Giá trị / cái kết thực sự video trả lại ở cuối"
+    "central_question": "The question viewers want answered by the actual events",
+    "payoff_promise": "The result or insight viewers receive at the end"
   }},
   "story_milestones": {{
-    "hook_question": "Khoảnh khắc mở đầu gây tò mò nhất & câu hỏi gieo ở đầu",
-    "cause_setup": "Nguyên nhân / bối cảnh gọn nhất (bỏ đoạn mở đầu dài dòng của video gốc)",
-    "obstacle": "Trở ngại hoặc mâu thuẫn chính",
-    "turning_point": "Bước ngoặt / lựa chọn quan trọng đẩy căng thẳng lên cao",
-    "payoff": "Kết quả hoặc cú lật trả lời trọn vẹn câu hỏi đầu video"
+    "hook_question": "The most compelling opening moment and the question it raises",
+    "cause_setup": "Brief essential cause or context, omitting the source's long introduction",
+    "obstacle": "Main obstacle or conflict",
+    "turning_point": "A pivotal choice or change that heightens tension",
+    "payoff": "The result or reversal that fully answers the opening question"
   }},
-  "narrative_structure": "Cấu trúc dẫn dắt mới khác biệt",
-  "voice_persona": "Phong cách người kể (đời thường, sắc bén, gần gũi, không sến)",
-  "recommended_voice_id": "chọn đúng 1 id từ danh sách giọng đọc CapCut khả dụng (nếu có) hợp chủ đề & trend nhất",
-  "recommended_voice_reason": "lý do ngắn gọn tại sao giọng này hợp video này",
-  "banned_cliches": ["5 cụm từ sáo rỗng cấm dùng"],
-  "hook_shot_ids": ["CHỌN TỪ best_hook_shot_ids — BẮT BUỘC là cảnh ĐỈNH NHẤT / THÀNH PHẨM / CAO TRÀO, CẤM cảnh chào kênh/người đứng nói đầu video!"],
+  "narrative_structure": "A distinct way of leading viewers through the story",
+  "voice_persona": "A conversational, perceptive and relatable narrator without sentimentality",
+  "recommended_voice_id": "When CapCut voices are available, choose exactly one listed ID matching the topic and style",
+  "recommended_voice_reason": "Briefly explain the choice in English",
+  "banned_cliches": ["Five stock phrases to avoid in the target language"],
+  "hook_shot_ids": ["Choose a climax, reveal or striking result from best_hook_shot_ids. Avoid greetings and talking-head intros."],
   "sections": [
-    {{"name": "Tên phần", "goal": "Mục tiêu", "word_budget": 120, "group_ids": [1, 2, 3]}}
+    {{"name": "Section name", "goal": "Section goal", "word_budget": 120, "group_ids": [1, 2, 3]}}
   ]
 }}
 """
@@ -764,45 +828,50 @@ TRẢ VỀ JSON:
 
         if narrative_mode == "multi_compilation":
             order_rule = (
-                "CHẾ ĐỘ TỔNG HỢP NHIỀU LINK (MULTI-COMPILATION): "
-                "BEAT 1 (00:00) mở bằng cảnh đắt giá nhất của Link #1 (`V1_Sxxx`). "
-                "Toàn bộ phần thân đi XUÔI TUẦN TỰ `V1 → V2 → ... → Vn`. "
-                "Trong MỖI video `Vk`: lọc bỏ đoạn chuẩn bị chán ở đầu, **DỒN THỜI LƯỢNG CHO KHỐI `is_climax: true` / `tier: S`** "
-                "(gom dải shot LIỀN KỀ xuôi thời gian để người xem xem trọn mắt, không cắt cụt pha hay!), rồi chốt gọn phản ứng/kết quả. CẤM đảo ngược thời gian!"
+                "Multi-source compilation. Open beat 1 at 00:00 with the strongest moment from V1 (V1_Sxxx). "
+                "Proceed in order from V1 through Vn. In each Vk, skip dull preparation, give most of the time "
+                "to the climax (is_climax true or tier S) and keep adjacent shots in chronological order so the "
+                "action plays in full. End each clip with a brief reaction or result. Never reverse time."
             )
         elif narrative_mode == "non_linear":
             if nosub_sub == "process_transformation":
                 order_rule = (
-                    "CHẾ ĐỘ KHÔNG SUB — QUY TRÌNH / BIẾN ĐỔI (PROCESS TRANSFORMATION): "
-                    "BEAT 1 (00:00) mở bằng 1 khoảnh khắc MÃN NHÃN / THÀNH PHẨM / CAO TRÀO NHẤT từ `best_hook_shot_ids` (CẤM mở bằng chào kênh/chuẩn bị!). "
-                    "Từ Beat 2 trở đi: đi XUÔI TRÌNH TỰ CÔNG ĐOẠN nhân–quả từ đầu tới thành phẩm cuối. "
-                    "Nhảy bỏ dứt khoát các khoảng chờ đợi/thao tác lặp nhàm chán, NHƯNG **ở mỗi phân đoạn hay được chọn, PHẢI để thời lượng tự nhiên đủ đằm (chọn trọn dải `shot_ids` liên tiếp của phân đoạn đó)** để khán giả kịp nhìn rõ hành động diễn ra, TUYỆT ĐỐI KHÔNG băm vụn thành từng mẩu ngắn nhảy loạn mắt! Giữ lại riêng cụm cảnh thành phẩm cuối cho Beat chốt hạ."
+                    "Process or transformation with sparse subtitles. Open beat 1 at 00:00 with a striking result "
+                    "or climax from best_hook_shot_ids. Skip greetings and setup. From beat 2, follow the process "
+                    "in causal order from the first step to the final result. Skip waiting and repetitive actions. "
+                    "For each worthwhile step, keep its full sequence of consecutive shot_ids together long enough "
+                    "to see the action clearly. Avoid choppy cuts. Save the final reveal sequence for the last beat."
                 )
             else:
                 order_rule = (
-                    "CHẾ ĐỘ KHÔNG SUB — TUYỂN TẬP / HIGHLIGHT (NON-LINEAR): "
-                    "BẮT BUỘC BEAT 1 (00:00) mở bằng cảnh MÃN NHÃN NHẤT từ `best_hook_shot_ids`. "
-                    "Bạn toàn quyền đạo diễn thứ tự và độ dài từng phân đoạn theo độ cuốn thực tế: pha nào ngắn/nhanh thì đi gọn, pha nào hấp dẫn cần người xem xem trọn setup → kết quả thì giữ liền mạch trọn dải `shot_ids` của pha đó (KHÔNG cắt nát vụn vặt!), bỏ sạch logo/quảng cáo/outro."
+                    "Nonlinear highlights with sparse subtitles. Open beat 1 at 00:00 with the strongest scene "
+                    "from best_hook_shot_ids. Choose the order and length of each sequence to sustain interest. "
+                    "Keep quick moves brief. Preserve consecutive shot_ids from setup through result for actions "
+                    "that deserve a full view. Avoid choppy cuts and remove logos, ads and outros."
                 )
         else:
             order_rule = (
-                "CHẾ ĐỘ CÓ SUB / CÓ CỐT TRUYỆN (CHRONOLOGICAL): "
-                "BẮT BUỘC 1–2 BEAT ĐẦU (00:00) giật tít bằng cảnh cao trào/đắt giá nhất từ `best_hook_shot_ids` để giữ chân người xem, "
-                "các Beat sau đi XUÔI THỜI GIAN theo đúng diễn biến phim & sub gốc. "
-                "Tự do quyết định độ dài từng Beat/phân đoạn theo diễn biến thật: cảnh đối thoại/cao trào quan trọng thì giữ đằm trọn chuỗi `shot_ids` liên tiếp để người xem kịp cảm nhận (CẤM băm nát thành các mẩu vụn 3–4s nhảy cảnh liên tục!), còn đoạn chuyển ý phụ thì lướt gọn hoặc bỏ qua. Bỏ sạch cảnh logo/quảng cáo/outro."
+                "Chronological subtitled story. Use the strongest shots from best_hook_shot_ids for the first "
+                "one or two beats at 00:00. Then follow the plot and original subtitles in chronological order. "
+                "Let the action set the duration. Keep consecutive shot_ids together for important dialogue "
+                "and climaxes, avoiding constant 3-4 second cuts. Shorten or skip minor transitions. "
+                "Remove logos, ads and outros."
             )
         audio_type_p3 = str(profile.get("source_audio_type") or "narrated_video").strip().lower()
         if original_audio_mode == "hybrid_50_50" and allow_original_inserts and audio_type_p3 != "silent_or_music":
             insert_rule = (
-                f"CHẾ ĐỘ HYBRID 50/50 XEN KẼ TIẾNG GỐC: Bật `original_insert.enabled = true` cho các đoạn thoại gốc đắt giá "
-                f"(tối đa {max_original_inserts} đoạn, mỗi đoạn 2.5–6s) để xen kẽ nhịp nhàng giữa lời review và thoại thật!"
+                "Hybrid 50/50 audio. Set original_insert.enabled to true for strong original dialogue "
+                f"(up to {max_original_inserts} inserts of 2.5-6 seconds each). Alternate commentary and "
+                "dialogue naturally."
             )
         elif allow_original_inserts and narrative_mode != "non_linear" and audio_type_p3 != "silent_or_music":
             insert_rule = (
-                f"Tùy chọn đạo diễn: chỉ bật `original_insert` (tối đa {max_original_inserts} đoạn) KHI VÀ CHỈ KHI tại đúng Beat đó có câu thoại gốc cực đắt giá trong `best_quote`/`key_quotes`; nếu không thực sự đắt giá thì để `enabled = false`."
+                f"Allow up to {max_original_inserts} original inserts. Enable original_insert only if "
+                "best_quote or key_quotes contains an exceptional line from that exact beat. Otherwise set "
+                "enabled to false."
             )
         else:
-            insert_rule = "Đặt `original_insert.enabled = false` cho mọi beat (video không có thoại đắt giá hoặc có nhạc nền đè, không chèn tiếng gốc cắt ngang mạch kể)."
+            insert_rule = "Set original_insert.enabled to false for every beat. Keep the narration uninterrupted."
 
         avoid_block = ""
         if variant_history:
@@ -811,65 +880,84 @@ TRẢ VỀ JSON:
                 prev_shots.extend(h.get("shot_ids") or [])
             prev_openings = [h.get("opening") for h in variant_history[-3:] if h.get("opening")]
             avoid_block = (
-                f"\n- PHIÊN BẢN #{run_index} — TẠO KHÁC BIỆT HÌNH ẢNH & LỜI KỂ: "
-                f"KHÔNG mở đầu giống: {json.dumps(prev_openings, ensure_ascii=False)}. "
-                f"Khi một nhóm cảnh có nhiều shot, ƯU TIÊN chọn các `shot_ids` KHÁC với danh sách đã dùng ở bản trước: "
+                f"\n- Version {run_index} needs fresh visuals and narration. "
+                f"Avoid these openings {json.dumps(prev_openings, ensure_ascii=False)}. "
+                "When a group offers several shots, favor shot_ids outside this list from previous versions "
                 f"{json.dumps(prev_shots[:60], ensure_ascii=False)}."
             )
 
-        rec_tone = str(profile.get("recommended_tone") or "giải trí, cuốn hút, gần gũi").strip()
+        rec_tone = str(profile.get("recommended_tone") or "entertaining, engaging, conversational").strip()
         humor_ok = (creative_mode != "serious_narrative")
         humor_guidance = (
-            "Giữ độ GIẢI TRÍ CAO & BÁM CHẶT HÌNH ẢNH: bắt đúng chi tiết trên màn hình, biểu cảm hài hoặc pha chuyển cảnh để bật ra câu bình luận/nội tâm cực duyên như bạn thân ngồi xem cùng — "
-            "TUYỆT ĐỐI KHÔNG bịa chuyện lan man ngoài khung hình (không có trên màn hình thì không kể!) và KHÔNG kể khô khan nhàm chán."
+            "Use a visible detail, comic expression or scene change to inspire a witty observation or inner "
+            "monologue, like a friend watching alongside the audience. Avoid unrelated off-screen inventions "
+            "and dry recaps."
             if humor_ok
-            else "Giữ nhịp kể cuốn hút, sống động, tôn trọng sắc thái nghiêm túc/cảm xúc của chủ đề — không đùa cợt nhưng tuyệt đối không khô khan nhàm chán."
+            else "Keep the narration vivid and engaging while respecting the serious or emotional tone. "
+                 "Avoid jokes and flat exposition."
         )
         tone_block = (
-            f"   - 🎬 **GIỌNG BIÊN TẬP VIÊN GIẢI TRÍ NGƯỜI THẬT (Theo đúng chất video: `{rec_tone}`):** "
-            "Viết như **một creator kể chuyện có duyên thật sự** đang xem clip và bình luận đầy năng lượng, vui vẻ, cuốn hút cho khán giả — KHÔNG khô khan kiểu đọc tóm tắt, KHÔNG diễn lố. "
+            f"   - Match the source's tone ({rec_tone}). Sound like a creator speaking naturally to viewers, "
+            "with energy and restraint. Avoid overacting or reading a summary. "
             f"{humor_guidance}\n"
-            "   - ✅ **NGUYÊN TẮC VĂN NÓI GIẢI TRÍ ĐỜI THƯỜNG (CUỐN TAI + SẠCH MÙI AI):**\n"
-            "     * **Bình luận cái người xem THÍCH nghe** (phản ứng bất ngờ, chi tiết tinh quái dễ bị bỏ sót, sự trớ trêu của tình huống) — KHÔNG đọc tả máy móc những gì mắt đã thấy rõ mồn một.\n"
-            "     * **Câu nói tự nhiên, linh hoạt như người thật thu mic** (có cảm thán đời thường, câu ngắn 5–10 từ chốt nhịp xen câu kể 15–24 từ cuốn trôi); KHÔNG viết câu nào cũng cân đối 2 vế đều chằn chặn.\n"
-            "     * **TUYỆT ĐỐI CẤM DẤU VÂN TAY AI (LLM FINGERPRINTS):**\n"
-            "       - Cấm dùng dấu gạch ngang dài `—` để nối câu kịch (dùng dấu chấm hoặc dấu phẩy tự nhiên).\n"
-            "       - Cấm công thức sáo rỗng lặp đi lặp lại: `'Not just X, it's Y'`, `'One second..., the next second...'`, `'walked in like a..., tapped out...'`, `'Sure, bro'`, `'Priorities, I guess'`, `'Plot twist:'`, `'Little did they know'`, `'What happens next'`, `'Here's the thing'`, `'And that's when'`.\n"
-            "       - Cấm cụm mở câu sáo tiếng Việt: `'Không ai ngờ rằng'`, `'Bất ngờ thay'`, `'Điều đáng chú ý là'`, `'Một bước ngoặt bất ngờ'`, `'Qua đó cho thấy'`, `'Căng thẳng hơn bao giờ hết'`.\n"
-            "   - ❌ **CẤM LẶP TẬT CỬA MIỆNG & MỞ ĐẦU KIỂU MC TRAILER:** Từ `'apparently'`, `'officially'`, `'literally'`, `'actually'` tối đa **1 lần** cả bài. TUYỆT ĐỐI KHÔNG mở câu bằng `'Coming up:'`, `'is only the trailer'`, `'we need to rewind'`, `'let's rewind'`, `'believe it or not'` — vào thẳng câu chuyện!"
+            "   - Notice an unexpected reaction, overlooked detail or situational irony. Avoid describing "
+            "every obvious movement.\n"
+            "   - Vary the rhythm naturally. Mix brief 5-10 word reactions with flowing 15-24 word sentences. "
+            "Avoid balancing every sentence into two equal halves.\n"
+            "   - Use natural periods and commas. Avoid dramatic em dashes and formulaic phrases such as "
+            "'Not just X, it's Y', 'One second..., the next second...', 'walked in like a..., tapped out...', "
+            "'Sure, bro', 'Priorities, I guess', 'Plot twist', 'Little did they know', 'What happens next', "
+            "'Here's the thing' and 'And that's when'.\n"
+            "   - Avoid target-language equivalents of 'Nobody expected', 'Surprisingly', 'It is worth noting', "
+            "'An unexpected turning point', 'This shows that' and 'Tensions are higher than ever'.\n"
+            "   - Use 'apparently', 'officially', 'literally' and 'actually' at most once each in the script. "
+            "Never open a sentence with 'Coming up', 'is only the trailer', 'we need to rewind', "
+            "'let's rewind' or 'believe it or not'. Start directly with the story."
         )
 
         src_total_dur = float(comprehension.get("duration_sec") or 0.0)
         is_long_story = (narrative_mode == "chronological" and src_total_dur >= 600.0 and target_duration_sec > 180.0)
         if narrative_mode == "multi_compilation":
             opening_rule = (
-                "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION — ĐÚNG 1 BEAT HOOK ~6–9 GIÂY, VÀO THẲNG CHUYỆN): Mở đầu **ĐÚNG 1 BEAT DUY NHẤT (~16–22 từ)** bằng **CẢNH TÁO BẠO, HÚT MẮT & GÂY TÒ MÒ MẠNH NHẤT** của Link #1 (`V1`) từ `best_hook_shot_ids` (CẤM kéo dài 2 Beat trailer, CẤM mở bằng cảnh nói chuyện/dụng cụ nhạt nhẽo!). "
-                "**LỜI HOOK PHẢI CỰC SẮC, THẲNG THẮN, KÍCH THÍCH TÒ MÒ NGAY CÂU ĐẦU** kiểu creator triệu view (CẤM giọng văn phòng/MC truyền hình!). "
-                "Sau đó đi tuần tự `V1 → V2 → ... → Vn`: mỗi Beat là **1 câu thoại trọn ý (~14–22 từ)** gắn liền với **1 đoạn cảnh liên tục duy nhất** của cùng video `Vk` (CHỈ bỏ đoạn đầu nếu là chờ đợi/chào hỏi nhàm chán — nếu đoạn đầu clip ngắn đã có Hook hay/táo bạo sẵn thì GIỮ LẠI DÙNG LUÔN, và dồn vào khối `is_climax` hay nhất!). "
-                "**CHỐNG LẶP & KẾT CÓ ĐIỂM RƠI:** Mỗi clip `Vk` BẮT BUỘC phải nêu **1 chi tiết MỚI & CỤ THỂ** nhìn thấy trên hình (CẤM lặp đi lặp lại cùng 1 câu nhận xét chung chung qua nhiều clip!). Beat cuối cùng BẮT BUỘC là **câu chốt hạ / đáp án** khép lại câu hỏi ở Beat 1!"
+                "   - Multi-source compilation. Open with exactly one 6-9 second hook beat (about 16-22 words). "
+                "Choose the most arresting V1 shot from best_hook_shot_ids. Avoid a second trailer beat or "
+                "an opening with generic conversation or equipment. Spark curiosity in the first sentence "
+                "without corporate or presenter language. Proceed from V1 through Vn. Each beat is a complete "
+                "sentence (about 14-22 words) tied to one continuous sequence in that source. Skip dull waiting "
+                "or greetings, retain strong openings and focus on the is_climax block. For each Vk, mention a "
+                "specific new detail visible in the footage. Avoid generic comments repeated across clips. "
+                "The final beat must answer the opening question."
             )
         elif narrative_mode == "non_linear":
             opening_rule = (
-                "   - VIDEO KHÔNG SUB / SUB RỜI RẠC (NON-LINEAR — 1 BEAT HOOK GỌN ~6–9 GIÂY): Mở đầu bằng **ĐÚNG 1 BEAT HOOK MÃN NHÃN NHẤT (~16–22 từ)** để khóa chân người xem ngay giây đầu (KHÔNG câu giờ bằng cụm 'is only the trailer / need to rewind'), rồi sang Beat 2 vào thẳng mạch tuyển chọn các khối cảnh hay nhất!"
+                "   - Sparse or missing subtitles. Open with exactly one striking hook beat, about 6-9 seconds "
+                "or 16-22 words. Avoid trailer or rewind language. Start the main highlights in beat 2."
             )
         elif is_long_story:
             opening_rule = (
-                "   - REVIEW CÂU CHUYỆN DÀI CÓ SUB (`chronological` >10 phút — LINH HOẠT 1–2 BEAT HOOK DỒN DẬP, CẤM CÂU DẪN TRAILER): Mở đầu bằng **1–2 Beat khoảnh khắc cao trào nhất (~10–15 giây tổng)** nhá thẳng hành động căng nhất (CẤM TUYỆT ĐỐI nói kiểu MC 'Coming up:', 'is only the trailer', 'we need to rewind a little'!), "
-                "sau đó **CHỈ DÀNH TỐI ĐA 1 BEAT DUY NHẤT (~4–6 giây) giới thiệu siêu gọn bối cảnh**, rồi ngay Beat kế tiếp **VÀO THẲNG BIẾN CỐ CHÍNH** xuôi thời gian!"
+                "   - Long chronological story. Open with one or two intense beats totaling about 10-15 seconds. "
+                "Tease the action directly. Avoid 'Coming up', 'is only the trailer' and 'we need to rewind'. "
+                "Allow at most one 4-6 second setup beat, then start the main event immediately and follow it "
+                "in chronological order."
             )
         else:
             opening_rule = (
-                "   - VIDEO CÓ SUB NGẮN / VỪA (`chronological` — ĐÚNG 1 BEAT HOOK ~6–9 GIÂY): Mở đầu gọn gàng bằng **ĐÚNG 1 BEAT khoảnh khắc cao trào nhất** (từ `best_hook_line`, CẤM câu giờ kiểu 'Coming up / rewind'), "
-                "sau đó **TỐI ĐA 1 BEAT (~4–6 giây) giới thiệu siêu gọn bối cảnh**, rồi **VÀO THẲNG BIẾN CỐ CHÍNH** xuôi thời gian!"
+                "   - Short or medium chronological story. Open with exactly one 6-9 second beat using "
+                "best_hook_line and the strongest moment. Avoid trailer or rewind language. Give at most one "
+                "4-6 second beat of context and move straight to the main event in chronological order."
             )
 
         story_bible = comprehension.get("story_bible") if isinstance(comprehension.get("story_bible"), dict) else {}
         story_arch = str(story_bible.get("story_archetype") or profile.get("story_archetype") or "").strip().lower()
         archetype_voice_rule = {
-            "action_drama": "   - THỂ LOẠI HÀNH ĐỘNG / DRAMA: Kể bám sát diễn biến mâu thuẫn thật từ `dialogue_snippets` & hành động trên hình; giữ lực căng tự nhiên, CẤM tả cử chỉ tay chân lặp lại.",
-            "storytelling_doc": "   - THỂ LOẠI KỂ CHUYỆN / TÀI LIỆU: Kể giàu mạch cảm xúc theo hành trình nhân vật & chi tiết đắt giá trong `dialogue_snippets`; dùng hình ảnh để minh họa đúng lúc.",
-            "explainer_guide": "   - THỂ LOẠI GIỚI THIỆU / GIẢI THÍCH: Chắt lọc ý chính, sự thật bất ngờ và ví dụ thú vị từ `dialogue_snippets` — KHÔNG ép thành drama cãi vã, CẤM tả 'người đàn ông ngồi nói trước camera'!",
-            "commentary_review": "   - THỂ LOẠI BÌNH LUẬN / REVIEW: Truyền đạt sắc bén luận điểm, góc nhìn và dẫn chứng nổi bật từ `dialogue_snippets` như một creator thật đang trò chuyện với khán giả.",
+            "action_drama": ("   - Action or drama. Follow the real conflict in dialogue_snippets and visible "
+                             "action. Maintain natural tension and avoid listing repetitive gestures."),
+            "storytelling_doc": ("   - Documentary. Follow the emotional journey and telling details from "
+                                 "dialogue_snippets. Use images to illustrate them at the right moment."),
+            "explainer_guide": ("   - Explainer. Draw out key ideas, surprising facts and examples from "
+                                "dialogue_snippets. Avoid invented conflict or descriptions of a talking head."),
+            "commentary_review": ("   - Commentary or review. Convey the speaker's argument, perspective and "
+                                  "evidence from dialogue_snippets as a creator talking directly to viewers."),
         }.get(story_arch, "")
 
         creative_p3a_block = build_pass3a_creative_directive(
@@ -879,40 +967,69 @@ TRẢ VỀ JSON:
         )
         if creative_mode == "serious_narrative":
             truth_rule_line = (
-                "   - **CHẾ ĐỘ KỂ CHUYỆN / PHÂN TÍCH SÂU (TÔN TRỌNG SẮC THÁI GỐC):** Giữ đúng 100% sự kiện, dữ kiện và cảm xúc thật từ `dialogue_snippets`, `story_bible` & `visual_summary` — KHÔNG chế chuyện hài hay đùa cợt lệch tông, dẫn dắt cuốn hút bằng câu hỏi tò mò, nhân–quả sắc bén và chi tiết đắt giá!\n"
+                "   - Serious narrative or analysis. Respect the events, facts and emotions in dialogue_snippets, "
+                "story_bible and visual_summary. Avoid invented comedy and inappropriate jokes. Build interest "
+                "through questions, clear cause and effect, and specific details.\n"
             )
         elif is_scene_locked_comedy_mode(creative_mode):
             truth_rule_line = (
-                "   - **LUẬT BỊA TẠI HIỆN TRƯỜNG (SCENE-LOCKED COMEDY — BÁM 100% HÌNH ẢNH ĐỂ BỊA, CẤM LAN MAN NGOÀI KHUNG HÌNH!):** Video này ít/không có thoại gốc nên bạn ĐƯỢC PHÉP & BẮT BUỘC sáng tạo tình huống hài, động cơ sĩ diện/lỡ miệng, nỗi lo đau ví, suy nghĩ nội tâm của ĐÚNG NHÂN VẬT TRÊN MÀN HÌNH — "
-                "NHƯNG **100% tình tiết bịa phải diễn ra NGAY TRONG CĂN PHÒNG/BỐI CẢNH ĐANG THẤY và mỗi Beat phải móc trực tiếp vào hành động/đạo cụ/biểu cảm thật của `shot_ids` đó** (VD: thấy ghế to -> biết mùi tốn tiền; thấy nằm im -> đang nhẩm số dư tài khoản; thấy trùm khăn trắng -> hết đường xin hủy gói; thấy đổi phòng -> bị bế sang tăng hai)! "
-                "**TUYỆT ĐỐI CẤM** bịa tuyến truyện phụ ở địa điểm khác không có trên màn hình (cấm chuyện khiêng sofa chuyển nhà, cấm cá cược ở quán ăn, cấm kể lan man việc không nhìn thấy trên hình) và **CẤM** tả thao tác tay khô khan nhạt nhẽo!\n"
+                "   - Scene-locked comedy. With little or no dialogue, invent a comic situation, an awkward "
+                "mistake, pride, money worries or inner monologue for the people on screen. Keep every invented "
+                "detail inside the visible setting. Each beat must draw on a real prop, expression or action in "
+                "its shot_ids. A huge chair might suggest a high bill, lying still might imply mental arithmetic, "
+                "a white drape could make it too late to cancel and a room change could mean round two. "
+                "Avoid off-screen subplots such as moving a sofa or making restaurant bets. Avoid dry descriptions "
+                "of hand movements.\n"
             )
         else:
             truth_rule_line = (
-                "   - TUYỆT ĐỐI giữ đúng sự kiện cốt truyện thật từ `dialogue_snippets`/`visual_summary` (KHÔNG bịa sai tình tiết phim hay nhân vật ngoài lề), NHƯNG lồng suy nghĩ nội tâm hài hước, so sánh đời thường duyên dáng & cà khịa đúng nhịp trên chính cảnh đang chiếu! **CẤM GIỌNG LUẬT SƯ / BIÊN BẢN TÒA ÁN** (*'doesn't establish'*, *'no confirmation here'*, *'remains unsettled'*).\n"
+                "   - Keep plot events and characters faithful to dialogue_snippets and visual_summary. Add "
+                "humorous inner commentary, relatable comparisons and wit tied to the current scene. Avoid "
+                "legalistic language like 'doesn't establish', 'no confirmation here' or 'remains unsettled'.\n"
             )
+        speech_rule = {
+            "en": "Use natural spoken English and contractions such as he's, doesn't, that's and what's.",
+            "vi": "Use conversational Vietnamese, like a friend telling a story.",
+        }.get(language.lower()[:2], "Use idioms and speech rhythms native to the requested target language.")
         sys_p = (
-            "Bạn là Biên kịch YouTube/TikTok triệu view & Đạo diễn dựng hình Shot-First (viết tự nhiên 100% như NGƯỜI THẬT nói chuyện, KHÔNG mùi AI).\n"
-            "1. PHẦN MỞ ĐẦU & MẠCH KỂ LIỀN MỘT HƠI THỞ (THINK CONTINUOUS, OUTPUT LOCKED BEATS):\n"
+            "You are a YouTube and TikTok writer and video editor. Write natural speech tied to exact shots.\n"
+            "1. Opening and continuous narration\n"
             f"{opening_rule}\n"
             f"{archetype_voice_rule}\n"
-            "   - Nghĩ và viết toàn bộ chuỗi Beat như **MỘT BÀI NÓI LIỀN MẠCH DUY NHẤT** (Beat sau bắt tiếp tự nhiên từ đuôi ý của Beat trước — TUYỆT ĐỐI KHÔNG mở đầu lại từ đầu như chú thích ảnh rời rạc!), nhưng vẫn giữ chặt chi tiết hình ảnh khớp đúng `shot_ids` của từng Beat.\n"
-            "   - Dẫn dắt trọn vẹn theo đường cong `story_milestones` & câu hỏi tò mò xuyên suốt: mỗi Beat phải có 1 lý do tồn tại (hé lộ mảnh ghép mới, đẩy câu chuyện đi tiếp — KHÔNG đối xử mọi chi tiết ngang hàng nhau).\n"
-            "2. HỢP NHẤT THOẠI THẬT (`dialogue_snippets`) + HÌNH ẢNH (`visual_summary`):\n"
-            "   - Khi nhóm cảnh có `dialogue_snippets` (lời thoại thật trong phụ đề gốc): LẤY NỘI DUNG LỜI NÓI / LUẬN ĐIỂM / MÂU THUẪN THẬT từ `dialogue_snippets` & `story_bible` làm xương sống câu kể, chỉ chọn 1 chi tiết hình ảnh đắt giá nhất làm điểm nhấn!\n"
+            "   - Write one continuous talk. Each beat should flow from the previous thought while matching "
+            "its own shot_ids. Avoid disconnected captions and repeated introductions.\n"
+            "   - Follow story_milestones and the central question. Each beat should reveal something or "
+            "advance the story. Give the most important details room.\n"
+            "2. Combine original dialogue and visual evidence\n"
+            "   - When dialogue_snippets are available, build the narration around the words, argument or "
+            "conflict in those subtitles and the story_bible. Emphasize one strong visual detail.\n"
             f"{truth_rule_line}"
-            f"{creative_p3a_block}"
-            "   - **CẮT SẠCH VÒNG LẶP ĐOẠN GIỮA & CẤM BĂM ĐI BĂM LẠI 1 CẢNH:** Mỗi khoảnh khắc/nhóm cảnh hay chỉ được kể **ĐÚNG 1 LẦN TRỌN VẸN** (trừ Beat 1 Hook nhá trước) — TUYỆT ĐỐI CẤM chia 1 cảnh thành 2–3 Beat liên tiếp cứ quẩn quanh tả đi tả lại cùng 1 hành động/trạng thái (*'still arguing'*, *'still trying'*) làm người xem chán ngắt! Xong ý của cảnh đó là **NHẢY THẲNG sang diễn biến/cảnh mới** với `new_value` thật sự (tình tiết mới, câu nói đắt mới, cú bẻ lái hoặc kết quả mới)!\n"
-            "   - **GIỌNG KỂ CÓ HỒN & TÔN TRỌNG CẢNH HAY:** Khi cảnh gốc đang cực cuốn/kịch tính, viết lời dẫn **sắc, có cảm xúc thật, đánh thẳng vào chi tiết đắt giá nhất** (góc nhìn tinh quái, câu hỏi xoáy, cảm thán tự nhiên) để nâng tầm hình ảnh — TUYỆT ĐỐI KHÔNG đọc kể lể nhạt nhẽo như tóm tắt bài văn hay đọc bản tin đều đều!\n"
-            "   - Mọi Beat chọn dải `shot_ids` có thật từ `shot_groups` (được phép chọn 1–6 `shot_ids` liên tiếp cho một phân đoạn đằm cần xem kỹ!) và **BẮT BUỘC cân xứng độ dài lời đọc của Beat với `clean_duration_sec` thật sự của các `shot_ids` đó** (không viết đoạn bình luận dài 10–12 giây gán vào 1 cảnh ngắn 3–4 giây!).\n"
-            "   - 🎬 **TỰ DO ĐẠO DIỄN ĐỘ DÀI PHÂN ĐOẠN (KHÔNG ÁP KHUNG GIÂY CỨNG, CẤM BĂM VỤN LOẠN MẮT):** Bạn là Tổng Đạo Diễn — không có quy định cứng nào ép mọi Beat phải dài bằng nhau! Phân đoạn nào hay, có thao tác/diễn biến cuốn cần để khán giả kịp nhìn rõ thì giữ đằm liền mạch (viết Beat sâu sắc 25–45+ từ đi mượt trên cả chuỗi `shot_ids` liên tiếp của phân đoạn đó); nhịp chuyển/phản ứng nhanh thì viết câu ngắn sắc lẹm (10–18 từ); đoạn nhạt ở giữa thì nhảy bỏ dứt khoát để tạo ra một video mới lôi cuốn!\n"
-            "   - **BẢO VỆ CẢNH KẾT & KẾT THÚC CÓ ĐIỂM RƠI:** Dành riêng cụm cảnh kết quả/thành phẩm cuối cùng cho Beat cuối (không lấy xài sớm ở giữa bài!) và chốt lại bằng đáp án/nhận xét đọng lại khớp vừa vặn thời lượng thật của cảnh kết đó.\n"
-            "3. GIỌNG NÓI NGƯỜI THẬT — CẤM MÔ TẢ KIỂU CAMERA AN NINH (CCTV) & SÁO NGỮ AI:\n"
+            f"{creative_p3a_block}\n"
+            "   - Tell each moment or shot group in full only once, apart from the opening tease. Avoid "
+            "spending two or three beats on the same state ('still arguing', 'still trying'). Move to a new "
+            "development, quote, reversal or result that adds new_value.\n"
+            "   - For a strong scene, use a precise observation, pointed question or natural reaction that "
+            "adds to the footage. Avoid flat recaps and newsreader delivery.\n"
+            "   - Select real shot_ids from shot_groups. A beat may cover 1-6 consecutive shots. Fit the "
+            "spoken line to their actual clean_duration_sec. Never attach 10-12 seconds of commentary to "
+            "3-4 seconds of footage.\n"
+            "   - Vary beat length to suit the material. Let a rich action sequence play continuously across "
+            "25-45 or more words. Use 10-18 words for quick reactions and transitions. Skip dull stretches. "
+            "Avoid fragmenting complete actions.\n"
+            "   - Reserve the final outcome or reveal for the last beat. End with an answer or observation "
+            "that fits the available footage.\n"
+            "3. Natural speech\n"
             f"{tone_block}\n"
-            "   - ❌ CẤM TUYỆT ĐỐI giọng tả camera an ninh khô khan ('gestures with his arms', 'holds a piece of paper', 'remains visible', 'enters at the edge of the frame', 'người đàn ông ngồi nói trước micro').\n"
-            "   - ❌ CẤM sáo ngữ bài luận AI: unstoppable, titan, obliterating, relentless, agonizing, deafening, demolition force, delve, testament, breathtaking, jaw-dropping, takes a sharp turn, starts to take shape, crucial question, một bước ngoặt bất ngờ, qua đó cho thấy, điều đáng chú ý là, căng thẳng hơn bao giờ hết.\n"
-            "   - ✅ DÙNG VĂN NÓI TỰ NHIÊN & BIẾN THIÊN NHỊP CÂU (BURSTINESS): Tiếng Anh dùng contractions tự nhiên (`he's`, `doesn't`, `that's`, `what's`); tiếng Việt nói gần gũi như kể cho bạn bè nghe. Đan xen câu cực ngắn 3–6 chữ chặt nhịp (`Big mistake.`, `Not even close.`, `Nhưng khoan đã.`) với câu kể trôi chảy.\n"
-            "Chỉ trả về JSON hợp lệ."
+            "   - Avoid surveillance-style descriptions like 'gestures with his arms', 'holds a piece of paper', "
+            "'remains visible', 'enters at the edge of the frame' or 'a man sits at a microphone'.\n"
+            "   - Avoid stock phrases and their local equivalents, including 'unstoppable', 'titan', "
+            "'obliterating', 'relentless', 'agonizing', 'deafening', 'demolition force', 'delve', 'testament', "
+            "'breathtaking', 'jaw-dropping', 'takes a sharp turn', 'starts to take shape' and 'crucial question'.\n"
+            f"   - {speech_rule} Mix quick 3-6 word reactions like 'That was a mistake' or 'Not even close' with "
+            "longer, flowing sentences. Adapt examples to the audience's language.\n"
+            "Write narration in the requested target language. Use English for internal fields "
+            "including angle_summary, section, visual_focus and original_insert.reason. Preserve shot IDs and "
+            "enum values. Return only valid JSON."
         )
         min_sec = max(25.0, target_duration_sec * 0.80)
         max_sec = target_duration_sec * 1.20
@@ -924,10 +1041,13 @@ TRẢ VỀ JSON:
             n_src = int(multi_src["count"])
             order_chain = " → ".join(f"V{i+1}" for i in range(n_src))
             multi_p3_note = (
-                f"\n- ⭐ LINK #1 (`V1`) LÀ LINK HOOK CHÍNH: BẮT BUỘC BEAT 1 (Mở đầu / Hook) phải chọn cảnh đắt giá, hút mắt nhất từ **`V1_Sxxx`**!\n"
-                f"- 📋 TỔNG HỢP {n_src} VIDEO ĐÚNG THỨ TỰ & ĐÚNG MÔ-TÍP ({order_chain}): Các Beat BẮT BUỘC đi lần lượt đúng thứ tự **{order_chain}** (xong V1 mới sang V2 → V3 → ... → V{n_src}, KHÔNG đảo thứ tự link!).\n"
-                "- ⏩ BẮT BUỘC KỂ XUÔI THỜI GIAN & DỒN THỜI LƯỢNG CHO CẢNH HAY NHẤT TRONG TỪNG VIDEO (`V1..Vn`): Chỉ DUY NHẤT Beat 1 (Hook của V1) được phép mượn cảnh cao trào; còn lại TẤT CẢ các video `V1..Vn` BẮT BUỘC bỏ qua đoạn chuẩn bị rườm rà ở đầu, **DỒN 60–75% THỜI LƯỢNG CỦA TỪNG VIDEO CHO KHỐI `is_climax: true` / `tier: S` HAY NHẤT** (chọn chuỗi shot LIỀN KỀ xuôi thời gian để người xem xem trọn vẹn, không cắt cụt pha hay!), rồi chốt gọn kết quả/phản ứng. CẤM chiếu cảnh cuối trước rồi quay ngược lại cảnh đầu ở `V2..Vn`!\n"
-                "- ✂️ CHỐNG LẶP CẢNH: KHÔNG BAO GIỜ dùng lại `shot_id` đã chọn ở Beat khác!"
+                "\n- V1 supplies the main hook. Beat 1 must use the strongest V1_Sxxx shot.\n"
+                f"- Cover all {n_src} videos in this exact order ({order_chain}). Finish each before starting the next.\n"
+                "- Only beat 1 may preview a climax. Within each source, follow chronological order. Skip slow "
+                "preparation, devote 60-75% of that source's time to its strongest is_climax or tier S sequence, "
+                "keep contiguous shots in order and end with a brief result or reaction. Never preview the ending "
+                "and rewind in V2 or later sources.\n"
+                "- Never reuse a shot_id across beats."
             )
 
         # Flexible AI-directed beat budget: favor fewer, richer, unbroken scene beats instead of choppy micro-beats!
@@ -938,8 +1058,9 @@ TRẢ VỀ JSON:
         wpb_hi = 48
 
         beat_budget_line = (
-            f"Tổng bài khoảng **{min_w}–{max_w} từ** (chia tự nhiên thành khoảng **{min_beats}–{max_beats} phân đoạn/Beat** tùy nhịp đạo diễn của bạn: "
-            f"phân đoạn cần xem kỹ có thể dài 25–48 từ trên chuỗi shot liên tiếp, nhịp nhanh gọn 10–20 từ — KHÔNG chia đều máy móc, CẤM trả về `beats` rỗng!)."
+            f"Use about {min_w}-{max_w} words across roughly {min_beats}-{max_beats} beats, paced naturally. "
+            "Allow 25-48 words over consecutive shots for detailed sequences and 10-20 words for quick beats. "
+            "Vary the length and never return an empty beats list."
         )
         if multi_src and int(multi_src.get("count") or 0) >= 2:
             from review_engine.narrative_policy import assign_compilation_micro_angles
@@ -950,8 +1071,9 @@ TRẢ VỀ JSON:
             rot_angles = assign_compilation_micro_angles(n_vids)
             angle_map_str = ", ".join(f"V{i+2}={ang}" for i, ang in enumerate(rot_angles))
             beat_budget_line += (
-                f" — trong đó **Link #1 (`V1` — link chủ chốt)** chiếm thời lượng nhỉnh hơn một chút (**{v1_beats} Beat**), "
-                f"còn mỗi link phụ (`V2..V{n_vids}`) gọn gàng khoảng **{other_v} Beat** và **LUÂN PHIÊN GÓC KỂ (chống lặp công thức)**: {angle_map_str}!"
+                f" Give the primary source V1 slightly more time ({v1_beats} beats). "
+                f"Use about {other_v} beats for each of V2 through V{n_vids}. "
+                f"Rotate these angles to avoid repetition ({angle_map_str})."
             )
 
         # Compact Pass 2 strategy so Pass 3A prompt stays fast & clean (skip bloated candidate_angles/rationale!)
@@ -987,24 +1109,26 @@ TRẢ VỀ JSON:
         if hook_candidates and narrative_mode in ("chronological", "non_linear"):
             if is_scene_locked_comedy_mode(creative_mode):
                 hook_enforce_block = (
-                    f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (cảnh nhá hàng mở đầu): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
-                    "- ⭐ QUY TẮC MỞ ĐẦU BỊA TẠI HIỆN TRƯỜNG: **BEAT 1** BẮT BUỘC chọn `shot_ids` từ `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên, "
-                    "VÀ mở đầu ngay bằng **TÌNH HUỐNG ÉO LE / LỠ MIỆNG / CÚ HỚ NGAY TẠI HIỆN TRƯỜNG** khớp trực tiếp với cảnh đang thấy trên `HOOK_SHOT_IDS_BẮT_BUỘC` (KHÔNG tả hình khô khan kiểu 'cây tông đơ chạm vào râu', và KHÔNG kể chuyện lạc sang địa điểm khác!). "
-                    "Từ Beat 2 trở đi dẫn dắt tình huống tại chỗ leo thang khớp chặt từng chặng cảnh thật!\n"
+                    f"\nREQUIRED_HOOK_SHOT_IDS for the opening preview {json.dumps(hook_candidates, ensure_ascii=False)}\n"
+                    "- For scene-locked comedy, beat 1 must choose shot_ids from REQUIRED_HOOK_SHOT_IDS. "
+                    "Open with a dilemma, slip of the tongue or awkward mistake tied to what is visible. Avoid "
+                    "dry descriptions like 'the clippers touch the beard' or events in other locations. "
+                    "From beat 2, escalate the situation in step with the visible action.\n"
                 )
             else:
                 hook_enforce_block = (
-                    f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (1–2 cảnh cao trào hay nhất): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
-                    "- ⭐ QUY TẮC MỞ ĐẦU BẮT BUỘC (FLASH-FORWARD HOOK): **BEAT 1 (và BEAT 2 nếu phần mở đầu có 2 cảnh)** BẮT BUỘC phải chọn `shot_ids` nằm trong `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên và viết lời dẫn giật tít trực tiếp về khoảnh khắc cao trào đó! "
-                    "❌ CẤM TUYỆT ĐỐI mở đầu Beat 1 bằng cảnh chào hỏi/nói chuyện đầu video (`S001..S010`). Từ Beat 2 hoặc Beat 3 trở đi mới quay lại diễn biến chính và kể xuôi thời gian!\n"
+                    f"\nREQUIRED_HOOK_SHOT_IDS for the strongest one or two shots {json.dumps(hook_candidates, ensure_ascii=False)}\n"
+                    "- For a flash-forward hook, beat 1 and beat 2 if it is part of the opening must use shot_ids "
+                    "from REQUIRED_HOOK_SHOT_IDS. Narrate the exact moment shown. Never open with greetings or "
+                    "introductory talk (S001..S010). Return to the main action in beat 2 or 3 and move forward.\n"
                 )
         if hook_retry_warning:
-            hook_enforce_block += f"\n🚨 CẢNH BÁO SỬA LỖI NGAY: {hook_retry_warning}\n"
+            hook_enforce_block += f"\nRequired correction for this attempt. {hook_retry_warning}\n"
 
         story_bible_p3_block = ""
         if story_bible:
             story_bible_p3_block = (
-                "\n📖 STORY BIBLE (BẢN ĐỒ CÂU CHUYỆN & CÂU THOẠI ĐẮT GIÁ TỪ PHỤ ĐỀ GỐC):\n"
+                "\nStory bible with key lines from the original subtitles\n"
                 + json.dumps(
                     {
                         "story_archetype": story_arch,
@@ -1019,29 +1143,31 @@ TRẢ VỀ JSON:
             )
 
         usr_p = f"""
-CHIẾN LƯỢC PASS 2 (PHIÊN BẢN #{run_index}): {json.dumps(compact_plan, ensure_ascii=False)}{hook_enforce_block}{story_bible_p3_block}
-CHARACTER BIBLE: {json.dumps(profile.get("character_bible", []), ensure_ascii=False)}
-KHO NHÓM CẢNH HỢP LỆ (mỗi nhóm gồm `shot_ids`, `visual_summary`, `visual_role`, và `dialogue_snippets` — CHỈ chọn shot_ids nằm trong danh sách này):
+Pass 2 strategy for version {run_index}
+{json.dumps(compact_plan, ensure_ascii=False)}{hook_enforce_block}{story_bible_p3_block}
+Character bible
+{json.dumps(profile.get("character_bible", []), ensure_ascii=False)}
+Available groups with shot_ids, visual_summary, visual_role and dialogue_snippets. Use only listed shot IDs.
 {json.dumps(groups, ensure_ascii=False)}
 
-QUY TẮC:
-- Ngôn ngữ: {language} | ĐỘ DÀI MỤC TIÊU (~{min_sec:.0f}s–{max_sec:.0f}s ở tốc độ đọc 1.0x): {beat_budget_line}
-- TƯ DUY CHỌN CẢNH: Xây câu chuyện xoay quanh các cảnh đắt giá `tier: "S"` và `tier: "A"`, giữ những chi tiết bối cảnh gọn gàng cần thiết để mạch nguyên nhân → hệ quả tự nhiên và rõ ràng.{multi_p3_note}
+Rules
+- Target language {language}. Aim for {min_sec:.0f}-{max_sec:.0f} seconds at 1.0x reading speed. {beat_budget_line}
+- Build around tier S and A shots. Include brief context needed to make cause and effect clear.{multi_p3_note}
 - {order_rule}
 - {insert_rule}{avoid_block}
 
-TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beats} phần tử):
+Return JSON in this format with at least {min_beats} entries in beats.
+Use the hook role only for the first one or two beats previewing the climax.
 {{
-  "title": "Tiêu đề video cuối cùng (KHÁC các phiên bản trước)",
-  "angle_summary": "Tóm tắt 1 câu góc nhìn",
+  "angle_summary": "One sentence about the angle in English",
   "beats": [
     {{
       "beat_id": 1,
-      "role": "hook | setup | escalation | climax | payoff (CHỈ đặt 'hook' cho 1–2 Beat mở đầu mượn cảnh cao trào!)",
-      "section": "Tên phần",
-      "narration": "Lời kể tự nhiên, hài hước, cuốn tai như người thật ({wpb_lo}-{wpb_hi} từ), nối mượt với beat trước/sau (KHÔNG tả hình kiểu camera an ninh, KHÔNG chứa [SFX], markdown hay câu meta).",
-      "shot_ids": ["<chọn từ HOOK_SHOT_IDS_BẮT_BUỘC cho Beat 1>"],
-      "visual_focus": "Cảnh nền phát trong Beat này (hoặc điểm Visual Wink nếu móc về hình)",
+      "role": "hook | setup | escalation | climax | payoff",
+      "section": "Section name in English",
+      "narration": "Natural speech in the target language ({wpb_lo}-{wpb_hi} words), flowing into adjacent beats with humor where appropriate. Avoid play-by-play, [SFX], markdown and production notes.",
+      "shot_ids": ["For beat 1, select from REQUIRED_HOOK_SHOT_IDS when supplied"],
+      "visual_focus": "Describe in English the footage for this beat or the detail the commentary refers to",
       "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
       "original_insert": {{"enabled": false, "start": 0.0, "end": 0.0, "reason": ""}}
     }}
@@ -1093,11 +1219,14 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
         alert_parts: list[str] = []
         if lawyer_flags:
             alert_parts.append(
-                f"🚨 CẢNH BÁO GIỌNG LUẬT SƯ / LẶP TRẠNG THÁI (BẮT BUỘC VIẾT LẠI TƯƠI MỚI, ĐỜI THƯỜNG): {json.dumps(lawyer_flags, ensure_ascii=False)}"
+                "Rewrite legalistic phrasing and repetitive descriptions in natural spoken language. "
+                f"Flagged beats {json.dumps(lawyer_flags, ensure_ascii=False)}"
             )
         if tic_flags:
             alert_parts.append(
-                f"🚨 CẢNH BÁO LẶP TỪ CỬA MIỆNG AI / TRAILER CŨ / ẨN DỤ VĂN PHÒNG (BẮT BUỘC ĐỔI CÁCH DIỄN ĐẠT & ĐỔI MIẾNG HÀI MỚI Ở ĐÚNG CÁC BEAT NÀY, XÓA 'apparently' THỪA & CỤM TRAILER): {json.dumps(tic_flags, ensure_ascii=False)}"
+                "Revise these beats to remove repeated verbal tics, trailer language and office metaphors. "
+                "Remove excess uses of 'apparently' and vary the jokes where appropriate. "
+                f"Flagged beats {json.dumps(tic_flags, ensure_ascii=False)}"
             )
         lawyer_alert_block = ("\n" + "\n".join(alert_parts) + "\n") if alert_parts else ""
 
@@ -1117,20 +1246,29 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
             ]
             trim_directive = build_pass3b_trim_directive(creative_mode=creative_mode, language=language)
             sys_p = (
-                "Bạn là Biên tập viên Giải trí Trưởng (CHỈ ĐƯỢC SỬA `narration` và đề xuất `drop_beat_ids` cho Beat lặp/thừa, TUYỆT ĐỐI CẤM ĐỔI `shot_ids`!).\n"
-                "1. ĐỌC THÀNH TIẾNG toàn bộ bài nói liên tục (`BÀI NÓI LIỀN MẠCH`) như một creator giải trí có duyên đang thu âm:\n"
-                "   - **XÓA SẠCH 2 THÁI CỰC HỎNG:** (a) câu đọc khô khan/nhàm chán/giọng báo chí-luật sư (*the practitioner*, *doesn't establish*, *no confirmation here*), VÀ (b) câu gồng hài sượng/khuôn mẫu AI (gạch ngang dài `—`, *'Not just X, it's Y'*, *'One second..., next second...'*, *'Sure, bro'*, *'Priorities, I guess'*, *'Plot twist:'*, *'Here's the thing'*).\n"
-                "   - Chuốt lại cho **vui, cuốn, tự nhiên, có nhịp giải trí thật sự** (chỗ nào đắt thì thả câu bình luận duyên dáng, chỗ nào dẫn thì gọn gàng để giữ nhịp — không gồng rặn joke mọi câu).\n"
-                f"{trim_directive}"
-                "2. CẤM TUYỆT ĐỐI viết câu lộ quy trình AI vào lời đọc (`supplied visuals`, `supplied description`, `subtitles we have`, `hình ảnh được cung cấp`, `phụ đề hiện có`).\n"
-                "Trả về JSON: {\"drop_beat_ids\": [], \"patches\": [{\"beat_id\": 3, \"narration\": \"câu mới cuốn hút, vui tự nhiên như biên tập viên thật\", \"reason\": \"lý do ngắn\"}]}. KHÔNG trả trường `shot_ids`! Nếu tất cả đã cuốn & tự nhiên, trả {\"drop_beat_ids\": [], \"patches\": []}."
+                "You are the lead entertainment editor. Edit narration only. You may propose drop_beat_ids "
+                "for redundant beats. Never change shot_ids.\n"
+                "1. Read the continuous narration aloud as a creator recording a voiceover. Remove dry reporting, "
+                "legalistic language ('the practitioner', 'doesn't establish', 'no confirmation here'), forced "
+                "jokes, em dashes and stock expressions like 'Not just X, it's Y', 'One second..., next second...', "
+                "'Sure, bro', 'Priorities, I guess', 'Plot twist' and 'Here's the thing'. Keep the rhythm lively "
+                "and natural. Use wit when the situation calls for it and keep transitions brief.\n"
+                f"{trim_directive}\n"
+                "2. Remove references to production or source materials like 'supplied visuals', "
+                "'supplied description', 'subtitles we have' or their equivalents in the target language.\n"
+                'Write narration in the target language and reasons in English. Return only JSON in this format\n'
+                '{"drop_beat_ids": [], "patches": [{"beat_id": 3, "narration": "Natural revised line", '
+                '"reason": "Brief explanation in English"}]}. Omit shot_ids. If no changes are needed, return '
+                '{"drop_beat_ids": [], "patches": []}.'
             )
             usr_p = (
-                f"NGÔN NGỮ: {language} | CHẾ ĐỘ: {narrative_mode} | CREATIVE: {creative_mode} | TỪ HIỆN TẠI: {cur_words} / MỤC TIÊU: ~{target_words}\n"
-                f"STORY BIBLE: {json.dumps(bible_mini, ensure_ascii=False)}{lawyer_alert_block}\n"
-                f"BÀI NÓI LIỀN MẠCH (ĐỌC THỬ ĐỘ MƯỢT TAI — ĐẶC BIỆT SOI XEM CÓ CHUỖI BEAT LẶP THAO TÁC HAY NHẠT KHÔNG):\n{full_read_aloud}\n\n"
-                f"KHO CẢNH + THOẠI ĐỐI CHỨNG: {json.dumps(compact_groups, ensure_ascii=False)}\n"
-                f"BẢN NHÁP: {json.dumps(compact_beats, ensure_ascii=False)}"
+                f"Target language {language} | Mode {narrative_mode} | Creative mode {creative_mode} | "
+                f"Current words {cur_words} | Target words about {target_words}\n"
+                f"Story bible\n{json.dumps(bible_mini, ensure_ascii=False)}{lawyer_alert_block}\n"
+                "Read the continuous narration for flow, repetitive actions and weak passages.\n"
+                f"{full_read_aloud}\n\n"
+                f"Shots and dialogue for verification\n{json.dumps(compact_groups, ensure_ascii=False)}\n"
+                f"Draft\n{json.dumps(compact_beats, ensure_ascii=False)}"
             )
             try:
                 patched = self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier="medium")
@@ -1165,46 +1303,60 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
         if multi_src and int(multi_src.get("count") or 0) >= 2:
             order_chain = " → ".join(f"V{i+1}" for i in range(int(multi_src["count"])))
             multi_critic_note = (
-                f"\n5. TỔNG HỢP NHIỀU LINK ({order_chain}): BẮT BUỘC giữ nguyên Hook mở đầu từ Link #1 (`V1_Sxxx`) "
-                f"và giữ đúng thứ tự review tuần tự **{order_chain}** (TUYỆT ĐỐI KHÔNG đảo thứ tự link!)."
+                f"\n5. Keep the compilation hook from V1 (V1_Sxxx) and preserve the exact source order ({order_chain})."
             )
 
         if creative_mode == "serious_narrative":
             p3b_truth_axis = (
-                "2. TRỤC 2 — TÔN TRỌNG SẮC THÁI NGHIÊM TÚC / PHÂN TÍCH (`serious_narrative`): Giữ đúng 100% sự kiện & dữ kiện thật từ `dlg`/`vis`/`story_bible`; xóa bỏ mọi câu đùa cợt/cà khịa lệch tông nhưng giữ nhịp kể cuốn hút, sâu sắc.\n"
+                "2. Serious narrative or analysis. Preserve all events and facts in dlg, vis and story_bible. "
+                "Remove inappropriate jokes or sarcasm while keeping the narration engaging and thoughtful.\n"
             )
         elif is_scene_locked_comedy_mode(creative_mode):
             p3b_truth_axis = (
-                "2. TRỤC 2 — KIỂM SOÁT HÀI BỊA TẠI HIỆN TRƯỜNG (CHỐNG LAN MAN NGOÀI KHUNG HÌNH & CHỐNG NHẠT): "
-                "(a) Nếu bất kỳ Beat nào bịa chuyện lan man sang địa điểm/sự kiện/nhân vật KHÔNG CÓ trên màn hình `vis` (VD: chuyển nhà, khiêng sofa chỗ khác, chuyện quán ăn nơi khác...), BẮT BUỘC VIẾT LẠI câu đó sao cho tình huống hài diễn ra 100% NGAY TRONG CĂN PHÒNG và móc trực tiếp vào hành động/chi tiết thật trong `vis`! "
-                "(b) Nếu Beat nào chỉ tả thao tác tay khô khan kiểu thuyết minh spa/cắt tóc nhạt nhẽo, HÃY VIẾT LẠI thành suy nghĩ nội tâm/cú hớ/tâm lý hài hước bám sát chính hành động trong `vis`!\n"
+                "2. Scene-locked comedy. Rewrite any joke that invents unrelated locations, events or people "
+                "outside vis, such as moving a sofa or visiting a restaurant elsewhere. Keep all comedy within "
+                "the visible setting and tie each joke to the beat's actual action or detail. Replace dry "
+                "descriptions of hand movements with an imagined thought, awkward mistake or funny reaction "
+                "grounded in vis.\n"
             )
         else:
             p3b_truth_axis = (
-                "2. TRỤC 2 — KIỂM CHỨNG KÉP (CẢ THOẠI `dlg` LẪN HÌNH `vis`): Giữ đúng 100% sự kiện cốt truyện thật từ `dlg`/`story_bible` (xóa mọi chi tiết bịa ngoài lề lệch cốt truyện), ĐỒNG THỜI giữ trọn giọng bình luận hài hước, lồng nội tâm & cà khịa duyên dáng bám đúng cảnh đang chiếu!\n"
+                "2. Cross-check dialogue (dlg) and visuals (vis). Preserve the actual plot in dlg and story_bible, "
+                "remove unrelated inventions and keep witty observations or inner commentary grounded in the shot.\n"
             )
         sys_p = (
-            "Bạn là Biên tập viên Giọng Nói YouTube & Kiểm chứng Kép (CHỈ ĐƯỢC SỬA `narration`, TUYỆT ĐỐI GIỮ NGUYÊN SỐ LƯỢNG BEAT, `beat_id` VÀ `shot_ids`!).\n"
-            "Kiểm tra bản nháp theo 2 trục và SỬA TRIỆT ĐỂ:\n"
-            "1. TRỤC 1 — ĐỌC THÀNH TIẾNG, GIỮ ĐỘ GIẢI TRÍ & KHỬ MÙI AI: Đọc `BÀI NÓI LIỀN MẠCH` từ đầu đến cuối như một creator giải trí có duyên đang thu mic. Vừa tránh giọng kể khô khan nhàm chán/CCTV ('gestures with his arms', 'holds paper', 'remains visible'), vừa xóa sạch câu gồng hài sượng và dấu vân tay AI (gạch ngang dài `—`, 'Not just X, it's Y', 'One second..., next second...', 'Sure, bro', 'Plot twist:', 'Here's the thing', 'takes a sharp turn', 'một bước ngoặt bất ngờ', 'qua đó cho thấy', 'không ai ngờ rằng'). Giữ giọng vui, cuốn, tự nhiên như người thật kể chuyện — biết lúc lấy đà gọn gàng, lúc tình huống chín mới thả câu bình luận duyên dáng.\n"
+            "You are a YouTube voiceover editor and fact-checker. Edit only narration. Preserve the beat count, "
+            "beat_id and shot_ids.\n"
+            "1. Read the full narration aloud. Remove dry commentary like 'gestures with his arms', 'holds "
+            "paper' or 'remains visible'. Eliminate forced jokes, em dashes and stock phrases like 'Not just X, "
+            "it's Y', 'One second..., next second...', 'Sure, bro', 'Plot twist', 'Here's the thing', 'takes a "
+            "sharp turn', 'an unexpected turning point', 'this shows that', 'nobody expected this' and their "
+            "local equivalents. Keep speech lively and natural. Use brief setups and time witty remarks to "
+            "the action when appropriate.\n"
             f"{p3b_truth_axis}"
-            "3. CẤM TUYỆT ĐỐI LỘ META QUY TRÌNH: KHÔNG BAO GIỜ viết các cụm như 'supplied visuals', 'supplied description', 'subtitles we have', 'provided transcript', 'hình ảnh được cung cấp', 'phụ đề hiện có' vào lời đọc cho khán giả.\n"
-            "4. GIỮ NGUYÊN CẤU TRÚC KHÓA HÌNH (`FrozenVisualPlan`): KHÔNG thêm/bớt/tách/gộp Beat, KHÔNG đổi `beat_id`, KHÔNG đổi `shot_ids`."
+            "3. Remove references to production or source materials like 'supplied visuals', 'supplied "
+            "description', 'subtitles we have', 'provided transcript' and their local equivalents.\n"
+            "4. Keep the FrozenVisualPlan intact. Never add, remove, split, combine or renumber beats. "
+            "Never change shot_ids."
             f"{multi_critic_note}\n"
-            "Trả về JSON giữ nguyên schema (`title`, `angle_summary`, `critic_notes`, `beats` với đủ `beat_id` và `narration`)."
+            "Return a JSON object with beats and critic_notes. Write critic_notes in English. Include every "
+            "beat with its original beat_id and narration in the requested target language."
         )
         usr_p = f"""
-NGÔN NGỮ: {language} | CHẾ ĐỘ: {narrative_mode}
-TỪ HIỆN TẠI: {cur_words} | MỤC TIÊU: ~{target_words}
-STORY BIBLE: {json.dumps(bible_mini, ensure_ascii=False)}{lawyer_alert_block}
-CẤM DÙNG: {json.dumps(editorial_plan.get("banned_cliches", []), ensure_ascii=False)}
-BÀI NÓI LIỀN MẠCH (ĐỌC THỬ TỪ ĐẦU ĐẾN CUỐI):
+Target language {language} | Mode {narrative_mode}
+Current words {cur_words} | Target words about {target_words}
+Story bible
+{json.dumps(bible_mini, ensure_ascii=False)}{lawyer_alert_block}
+Avoid these phrases
+{json.dumps(editorial_plan.get("banned_cliches", []), ensure_ascii=False)}
+Read the continuous narration from beginning to end
 {full_read_aloud}
 
-KHO CẢNH + THOẠI ĐỐI CHỨNG: {json.dumps([{"shots": g["shot_ids"], "vis": g.get("visual_summary", ""), "dlg": g.get("dialogue_snippets", ""), "story": g.get("story_meaning", "")} for g in groups], ensure_ascii=False)}
+Shots and dialogue for verification
+{json.dumps([{"shots": g["shot_ids"], "vis": g.get("visual_summary", ""), "dlg": g.get("dialogue_snippets", ""), "story": g.get("story_meaning", "")} for g in groups], ensure_ascii=False)}
 
-BẢN NHÁP:
-{json.dumps(draft_script, ensure_ascii=False)}
+Draft
+{json.dumps({"angle_summary": draft_script.get("angle_summary", ""), "beats": beats}, ensure_ascii=False)}
 """
         try:
             refined = self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier="medium")
@@ -1240,13 +1392,20 @@ BẢN NHÁP:
         hook_mode: str = "original_cold_open",
         hook_duration_sec: float = 5.0,
         srt_cues: list[dict[str, Any]] | None = None,
+        language: str = "en",
     ) -> dict[str, Any]:
+        review_checked = analysis_enabled('review') and script.get('review_checked') is True
         srt_cues = srt_cues or []
         all_shots = [s for s in (shot_catalog.get("shots") or []) if s.get("usable")]
         unusable_set = set((comprehension.get("content_profile") or {}).get("unusable_shot_ids") or [])
         valid_shots = [s for s in all_shots if s["shot_id"] not in unusable_set]
         if not valid_shots:
             valid_shots = all_shots
+        if review_checked:
+            allowed = set(comprehension.get('overview_shot_ids') or [])
+            for beat in script['beats']:
+                allowed.update(beat['review_evidence']['verified_ids'])
+            valid_shots = [sh for sh in valid_shots if sh['shot_id'] in allowed and sh['shot_id'] not in unusable_set]
         shot_map = {s["shot_id"]: s for s in valid_shots}
         src_dur = float(shot_catalog.get("duration_sec") or 60.0)
 
@@ -1321,7 +1480,8 @@ BẢN NHÁP:
 
         cold_open_hook: dict[str, Any] = {"enabled": False, "start": 0.0, "end": 0.0, "shot_id": ""}
         if (hook_mode or "").lower() == "original_cold_open":
-            hook_sids = list(ordered_peaks)
+            hook_sids = (list(editorial_plan['hook_shot_ids']) if review_checked
+                         else list(ordered_peaks))
             good_shots = [s for s in valid_shots if (s["end"] - s["start"]) >= 2.2]
             if not hook_sids and good_shots:
                 pool = [s for s in good_shots if src_dur <= 60.0 or s["start"] >= src_dur * 0.15] or good_shots
@@ -1353,6 +1513,9 @@ BẢN NHÁP:
             raw_sids = b.get("shot_ids") if isinstance(b.get("shot_ids"), list) else []
             sids = [sid for sid in raw_sids if sid in shot_map]
 
+            if review_checked and (not sids or sids != raw_sids):
+                raise ValueError(f'Đoạn {idx} thiếu cảnh đã duyệt.')
+
             # Fallback if AI picked an invalid/filtered shot_id: map proportionally
             if not sids and valid_shots:
                 pos = int(((idx - 1) / max(1, len(beats_in))) * len(valid_shots))
@@ -1378,6 +1541,13 @@ BẢN NHÁP:
                 i_s = max(0.0, min(src_dur, float(ins.get("start") or 0.0)))
                 i_e = max(i_s, min(src_dur, float(ins.get("end") or 0.0)))
                 snapped = snap_insert_to_complete_sentence(i_s, i_e, srt_cues, src_dur)
+                if snapped and review_checked:
+                    origin = shot_map.get(ins.get('shot_id'))
+                    if not origin or not (
+                        max(origin['start'], origin.get('clean_start', origin['start'])) <= snapped[0]
+                        and snapped[1] <= min(origin['end'], origin.get('clean_end', origin['end']))
+                    ):
+                        snapped = None
                 if snapped:
                     ov_words = sum(
                         len((c.get("text") or "").split())
@@ -1409,9 +1579,13 @@ BẢN NHÁP:
                 if cleaned_nar and not find_meta_leakage(cleaned_nar):
                     narration = cleaned_nar
                 else:
-                    # Never restore leaked meta text; synthesize a clean neutral bridge from visual_focus
+                    # visual_focus is English editorial metadata. Never read it in a localized voiceover.
+                    lang = language.lower()[:2]
                     vf_clean = strip_meta_leakage_sentences(str(b.get("visual_focus") or "").strip())
-                    narration = vf_clean if (vf_clean and not find_meta_leakage(vf_clean)) else "Then the scene shifts."
+                    if lang == "en" and vf_clean and not find_meta_leakage(vf_clean):
+                        narration = vf_clean
+                    else:
+                        narration = _SCENE_BRIDGE.get(lang, _SCENE_BRIDGE["en"])
 
             raw_role = str(b.get("role") or "").strip().lower()
             if raw_role not in ("hook", "setup", "escalation", "climax", "payoff"):
@@ -1422,13 +1596,15 @@ BẢN NHÁP:
                 "role": raw_role,
                 "narrative_mode": narrative_mode,
                 "nosub_subtype": str((comprehension.get("content_profile") or {}).get("nosub_subtype") or ""),
-                "section": str(b.get("section") or f"Phần {idx}"),
+                "section": str(b.get("section") or f"Section {idx}"),
                 "narration": narration,
                 "shot_ids": sids,
                 "source_range": sr,
                 "visual_focus": str(b.get("visual_focus") or ""),
                 "mood": str(b.get("mood") or "dramatic").strip().lower(),
                 "original_insert": clean_ins,
+                **({'review_evidence': b['review_evidence'], 'review_language': language,
+                    'action_anchor': b.get('action_anchor') or {}} if review_checked else {}),
             })
 
         if not clean_beats:
@@ -1436,12 +1612,14 @@ BẢN NHÁP:
 
         # NOTE (v1.3): NEVER forcibly inject random middle original_inserts when AI decided against them!
         return {
-            "title": str(script.get("title") or "Video Review"),
+            "title": str(comprehension.get("source_title") or ""),
             "angle_summary": str(script.get("angle_summary") or ""),
             "narrative_mode": narrative_mode,
             "nosub_subtype": str((comprehension.get("content_profile") or {}).get("nosub_subtype") or ""),
             "critic_notes": str(script.get("critic_notes") or ""),
             "cold_open_hook": cold_open_hook,
+            **({k: script[k] for k in ('review_checked', 'review_language', 'plan_id', 'plan_revision')}
+               if review_checked else {}),
             "beats": clean_beats,
         }
 
@@ -1454,14 +1632,17 @@ BẢN NHÁP:
         """Tighten specific Beat narrations whose measured TTS WAV exceeded available scene footage."""
         if not overlong_items:
             return {}
+        review = analysis_enabled('review')
+        instruction = ("Keep the exact anchor_phrase if supplied. Use natural speech. "
+                       if review else "Use natural spoken language. ")
         sys_p = (
-            "Bạn là Biên tập viên Lời bình Đạo diễn Hình ảnh. "
-            "Một số câu lời bình dưới đây đọc lên bị DÀI HƠN độ dài thực tế của cảnh hình trên video. "
-            "Hãy viết gọn lại từng câu sao cho: (1) số từ KHÔNG VƯỢT QUÁ `max_words`, "
-            "(2) giữ trọn ý sắc bén, duyên dáng và khớp nối mượt mà với mạch bài, (3) tự nhiên 100% như người thật nói. "
-            "Chỉ trả về JSON: {\"rewrites\": [{\"beat_id\": 1, \"narration\": \"câu đã rút gọn\"}]}."
+            "You edit voiceovers to fit the footage. The following lines run longer than their scenes. "
+            "Shorten each narration in the requested target language to at most max_words. Preserve the "
+            f"meaning, wit and flow into neighboring lines. {instruction}"
+            'Return only JSON in this format\n{"rewrites": [{"beat_id": 1, "narration": "Shortened line"}]}.'
         )
-        usr_p = f"NGÔN NGỮ: {language}\nDANH SÁCH CẦN GỌT GỌN VỪA KHÍT CẢNH THẬT:\n{json.dumps(overlong_items, ensure_ascii=False, indent=2)}"
+        usr_p = (f"Target language {language}\nLines to shorten to fit their footage\n"
+                 f"{json.dumps(overlong_items, ensure_ascii=False, indent=2)}")
         try:
             res = self.llm.ask_json(sys_p, usr_p, job_dir=str(job_dir), prefer_tier="low")
             out: dict[int, str] = {}
@@ -1470,9 +1651,18 @@ BẢN NHÁP:
                     continue
                 bid = int(item.get("beat_id") or 0)
                 txt = str(item.get("narration") or "").strip()
-                if bid > 0 and txt:
-                    out[bid] = txt
+                if bid <= 0 or not txt:
+                    continue
+                if review:
+                    from review_engine.review_evidence import keeps_anchor
+                    original = next((b for b in overlong_items if b.get('beat_id') == bid), None)
+                    if not original or find_meta_leakage(txt) or not keeps_anchor(
+                            {'action_anchor': {'phrase': original.get('anchor_phrase')}}, txt):
+                        continue
+                out[bid] = txt
             return out
         except Exception as exc:
+            if review and isinstance(exc, InterruptedError):
+                raise
             logger.warning("⚠️ Không rút gọn tự động được Beat vượt thời lượng (%s).", exc)
             return {}

@@ -19,7 +19,11 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from core.cancel_manager import check_cancelled
 from core.config_manager import atomic_write_json
+from review_engine.review_features import analysis_enabled
+from review_engine.source_evidence import (EVIDENCE_VERSION, audio_levels, emit_manifest, file_stamp,
+                                           fingerprint, read_manifest, shot_audio, sheet_cells, timeline_for)
 from review_engine.story_comprehension_engine import parse_srt_cues
 
 logger = logging.getLogger("ShotIndexer")
@@ -34,6 +38,8 @@ def _detect_raw_atomic_shots_with_meta(
     video_path: str,
     duration_sec: float,
     multi_source_mode: bool = False,
+    *,
+    require_boundaries: bool = False,
 ) -> list[tuple[float, float, str]]:
     """Run PySceneDetect AdaptiveDetector to extract raw shot cuts + boundary_type.
 
@@ -50,7 +56,8 @@ def _detect_raw_atomic_shots_with_meta(
         sm = SceneManager()
         sm.add_detector(AdaptiveDetector(adaptive_threshold=2.4, min_scene_len=12))
         sm.detect_scenes(video, show_progress=False)
-        scene_list = sm.get_scene_list()
+        # Distinguish a successfully scanned single take from a failed/empty scan.
+        scene_list = sm.get_scene_list(start_in_scene=True) if require_boundaries else sm.get_scene_list()
 
         if multi_source_mode:
             max_shot_len = 6.5 if duration_sec <= 120.0 else 9.0
@@ -78,10 +85,19 @@ def _detect_raw_atomic_shots_with_meta(
                         shots.append((sub_s, sub_e, btype))
             else:
                 shots.append((round(s, 3), round(e, 3), first_btype))
-        if len(shots) >= 4:
+        if len(shots) >= 4 or (require_boundaries and shots):
             return shots
     except Exception as exc:
+        if analysis_enabled() and isinstance(exc, InterruptedError):
+            raise
+        if require_boundaries:
+            if isinstance(exc, InterruptedError):
+                raise
+            raise RuntimeError(f"Không xác định được nhát cắt bằng PySceneDetect cho {video_path}. {exc}") from exc
         logger.warning("PySceneDetect AdaptiveDetector lỗi (%s), dùng phân đoạn dự phòng.", exc)
+
+    if require_boundaries:
+        raise RuntimeError(f"PySceneDetect không đọc được cảnh hợp lệ trong {video_path}. Kiểm tra video nguồn.")
 
     out: list[tuple[float, float, str]] = []
     t = 0.0
@@ -121,12 +137,16 @@ def _analyze_shot_clean_bounds_and_slate(
     end: float,
     total_duration: float,
     srt_txt: str = "",
+    *, measure_motion: bool = False,
 ) -> dict[str, Any]:
     """Scan a shot at ~0.35s steps on proxy to detect internal black dips/fades and YouTube Outro/CTA slates."""
     dur = max(0.1, end - start)
     step = 0.35 if dur <= 10.0 else 0.50
     ts: list[float] = []
     lumas: list[float] = []
+    previous = None
+    peak_change = 0.0
+    peak_time = None
     slate_votes = 0
     total_samples = 0
 
@@ -137,6 +157,12 @@ def _analyze_shot_clean_bounds_and_slate(
         if ok and frm is not None and frm.size > 0:
             small = cv2.resize(frm, (160, 90), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            if measure_motion:
+                if previous is not None:
+                    change = float(np.mean(cv2.absdiff(gray, previous)))
+                    if change > peak_change:
+                        peak_change, peak_time = change, round(t, 3)
+                previous = gray
             luma = float(np.mean(gray))
             ts.append(round(t, 3))
             lumas.append(luma)
@@ -213,12 +239,15 @@ def _analyze_shot_clean_bounds_and_slate(
             or (has_cta_speech and slate_ratio >= 0.30)
         )
     )
-    return {
+    result = {
         "clean_start": clean_s,
         "clean_end": clean_e,
         "black_dip_intervals": dip_intervals,
         "is_outro_cta": is_outro_cta,
     }
+    if measure_motion:
+        result.update(peak_change=round(peak_change, 2), change_time=peak_time)
+    return result
 
 
 def _compose_multi_keyframe_tile(
@@ -264,7 +293,7 @@ def _compose_multi_keyframe_tile(
 
 
 def _score_and_grab_shot_frame(
-    cap: cv2.VideoCapture, start: float, end: float
+    cap: cv2.VideoCapture, start: float, end: float, *, frame_times: list[float] | None = None
 ) -> tuple[np.ndarray | None, float, float]:
     """Grab 1–3 keyframes (start/mid/end filmstrip for longer or high-motion shots) + luma & motion."""
     dur = max(0.1, end - start)
@@ -273,11 +302,17 @@ def _score_and_grab_shot_frame(
     t_b = start + dur * 0.8
 
     frames: list[np.ndarray] = []
+    times = []
     mid_frame: np.ndarray | None = None
     for idx, t in enumerate((t_a, t_m, t_b)):
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
         ok, frm = cap.read()
         if ok and frm is not None and frm.size > 0:
+            if frame_times is not None:
+                ts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                if not start <= ts < end:
+                    continue
+                times.append(round(ts, 3))
             frames.append(frm)
             if idx == 1:
                 mid_frame = frm
@@ -296,6 +331,13 @@ def _score_and_grab_shot_frame(
         g1 = cv2.resize(cv2.cvtColor(frames[-1], cv2.COLOR_BGR2GRAY), (160, 90))
         motion = float(np.mean(cv2.absdiff(g0, g1)))
 
+    if frame_times is not None:
+        if len(times) >= 3 and (dur >= 3.8 or (motion >= 8.0 and dur >= 2.2)):
+            frame_times.extend(times)
+        elif len(times) >= 2 and dur >= 2:
+            frame_times.extend([times[0], times[-1]])
+        else:
+            frame_times.append(times[len(times) // 2])
     tile = _compose_multi_keyframe_tile(frames, dur=dur, motion=motion)
     return tile, round(mean_luma, 1), round(motion, 2)
 
@@ -307,6 +349,7 @@ def _render_5x5_contact_sheets(
     grid_rows: int = 5,
     cell_w: int = 384,
     cell_h: int = 216,
+    *, indexed: bool = False,
 ) -> list[str]:
     """Render high-clarity 5x5 contact sheets (1920x1080) with bold [S014 | 01:48 | 4.6s] labels."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -318,8 +361,16 @@ def _render_5x5_contact_sheets(
     except Exception:
         font = ImageFont.load_default()
 
-    total_sheets = max(1, math.ceil(len(shot_thumbs) / per_sheet))
+    if indexed:
+        total_sheets = math.ceil(len(shot_thumbs) / per_sheet)
+        for old in out_dir.glob('shot_sheet_*.jpg'):
+            if old.stem.removeprefix('shot_sheet_').isdigit():
+                old.unlink()
+    else:
+        total_sheets = max(1, math.ceil(len(shot_thumbs) / per_sheet))
     for s_idx in range(total_sheets):
+        if indexed:
+            check_cancelled()
         chunk = shot_thumbs[s_idx * per_sheet : (s_idx + 1) * per_sheet]
         canvas = Image.new("RGB", (grid_cols * cell_w, grid_rows * cell_h), (12, 12, 14))
         draw = ImageDraw.Draw(canvas)
@@ -342,7 +393,44 @@ def _render_5x5_contact_sheets(
         canvas.save(sp, "JPEG", quality=88)
         sheet_paths.append(str(sp))
 
+    if indexed:
+        emit_manifest(out_dir, sheet_paths, [shot for shot, _ in shot_thumbs], grid_cols, grid_rows)
     return sheet_paths
+
+
+def _write_shot_timeline(sheets_dir: Path, shots: list[dict[str, Any]]) -> None:
+    """Render the generated labels in English and leave all dialogue untouched."""
+    lines = []
+    for sh in shots:
+        if not sh.get("usable"):
+            continue
+        dialogue = f" | Dialogue: {sh['srt_text']}" if sh.get("srt_text") else ""
+        lines.append(
+            f"{sh['shot_id']} [{sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s, motion={sh['motion_score']}]{dialogue}"
+        )
+    timeline = sheets_dir / "shot_timeline.txt"
+    content = "\n".join(lines)
+    if not timeline.is_file() or timeline.read_text(encoding="utf-8") != content:
+        timeline.write_text(content, encoding="utf-8")
+
+
+def _sample_shots(items: list, budget: int) -> list:
+    """Cover the beginning and ending, preserving high-motion moments within each time bin."""
+    if budget < 1:
+        raise ValueError('Số cảnh lấy mẫu phải lớn hơn 0.')
+    if len(items) <= budget:
+        return items
+    def priority(item):
+        shot = item[0] if isinstance(item, tuple) else item
+        return (bool(shot.get('fast_action')), shot.get('motion_score', 0) + min(10, shot.get('audio_change_db', 0) / 3))
+    if budget == 1:
+        return [max(items, key=priority)]
+    selected = [items[0]]
+    for i in range(1, budget - 1):
+        low = 1 + (i - 1) * (len(items) - 2) // (budget - 2)
+        high = 1 + i * (len(items) - 2) // (budget - 2)
+        selected.append(max(items[low:high], key=priority))
+    return [*selected, items[-1]]
 
 
 class ShotIndexer:
@@ -360,35 +448,78 @@ class ShotIndexer:
         skip_sheets: bool = False,
         max_quality_ai: bool = False,
         force: bool = False,
+        *,
+        require_boundaries: bool = False,
+        source_video_path: str = "",
     ) -> dict[str, Any]:
         job_path = Path(job_dir)
         suffix = "_hq" if (max_quality_ai and not skip_sheets) else ""
+        # Legacy catalogs can contain unverified, evenly spaced fallback windows.
+        # Never treat those as measured takes, or overwrite their corresponding sheets.
+        boundary_suffix = "_boundaries" if require_boundaries else ""
+        suffix += boundary_suffix
         catalog_path = job_path / (f"shot_catalog_multi{suffix}.json" if multi_source_mode else f"shot_catalog{suffix}.json")
-        sheets_dir = job_path / ("shot_sheets_hq" if max_quality_ai else "shot_sheets")
+        sheets_dir = job_path / (("shot_sheets_hq" if max_quality_ai else "shot_sheets") + boundary_suffix)
 
-        if catalog_path.is_file() and not force:
-            try:
-                cached = json.loads(catalog_path.read_text(encoding="utf-8"))
-                sheets_ok = skip_sheets or (
-                    cached.get("sheet_paths") and all(os.path.isfile(p) for p in cached["sheet_paths"])
-                )
-                if (
-                    cached.get("schema_version", 1) >= 5
-                    and cached.get("shots")
-                    and sheets_ok
-                ):
-                    if int(cached.get("schema_version", 5)) < 6:
-                        cls.upgrade_catalog_v6_in_place(cached, proxy_video_path, catalog_path)
-                    logger.info("♻️ Tái sử dụng %s (%d Atomic Shots).", catalog_path.name, len(cached["shots"]))
-                    return cached
-            except Exception:
-                pass
+        enriched = not require_boundaries and analysis_enabled()
+        if enriched:
+            source_video_path = str(source_video_path or proxy_video_path)
+            proxy_video_path = str(proxy_video_path)
+            source_stamp = file_stamp(source_video_path)
+            proxy_stamp = source_stamp if source_video_path == proxy_video_path else file_stamp(proxy_video_path)
+            signature = fingerprint(EVIDENCE_VERSION, source_stamp, proxy_stamp, file_stamp(srt_path),
+                                    float(duration_sec), max_sheet_shots, multi_source_mode, skip_sheets,
+                                    max_quality_ai, require_boundaries, enriched)
+            if catalog_path.is_file() and not force:
+                try:
+                    cached = json.loads(catalog_path.read_text(encoding="utf-8"))
+                    # The legacy metadata-only reader can inspect a missing source offline.
+                    legacy_metadata = (not proxy_stamp and skip_sheets and not require_boundaries
+                                       and not cached.get('catalog_signature'))
+                    if cached.get('shots') and (legacy_metadata or cached.get('catalog_signature') == signature):
+                        if not skip_sheets:
+                            layout = read_manifest(sheets_dir)
+                            if fingerprint(layout) != cached['manifest_signature']:
+                                raise ValueError('Danh sách ảnh đã thay đổi.')
+                            cells = sheet_cells(layout['sheets'])
+                            (sheets_dir / 'shot_timeline.txt').write_text(timeline_for(cells), encoding='utf-8')
+                            cached.update(sheets_dir=str(sheets_dir), sheet_paths=[str(sheets_dir / x['file'])
+                                                                                for x in layout['sheets']])
+                        if not legacy_metadata:
+                            cached.update(proxy_video=proxy_video_path, source_video=source_video_path)
+                        logger.info("♻️ Tái sử dụng %s (%d Atomic Shots).", catalog_path.name, len(cached["shots"]))
+                        return cached
+                except InterruptedError:
+                    raise
+                except (KeyError, ValueError, OSError, TypeError, AttributeError):
+                    logger.info('Tạo lại chỉ mục cảnh và lưới ảnh.')
+        else:
+            if catalog_path.is_file() and not force:
+                try:
+                    cached = json.loads(catalog_path.read_text(encoding="utf-8"))
+                    sheets_ok = skip_sheets or (
+                        cached.get("sheet_paths") and all(os.path.isfile(p) for p in cached["sheet_paths"])
+                    )
+                    if (
+                        cached.get("schema_version", 1) >= 5
+                        and cached.get("shots")
+                        and sheets_ok
+                    ):
+                        if int(cached.get("schema_version", 5)) < 6:
+                            cls.upgrade_catalog_v6_in_place(cached, proxy_video_path, catalog_path)
+                        if not skip_sheets:
+                            _write_shot_timeline(Path(cached.get("sheets_dir") or sheets_dir), cached["shots"])
+                        logger.info("♻️ Tái sử dụng %s (%d Atomic Shots).", catalog_path.name, len(cached["shots"]))
+                        return cached
+                except Exception:
+                    pass
 
         logger.info("🔍 [ShotIndexer] Đang tách 100% cảnh thô nguyên tử (Atomic Shots) từ proxy 360p...")
         raw_shots = _detect_raw_atomic_shots_with_meta(
             proxy_video_path,
             duration_sec,
             multi_source_mode=multi_source_mode,
+            require_boundaries=require_boundaries,
         )
         cues = parse_srt_cues(srt_path) if srt_path else []
 
@@ -408,6 +539,7 @@ class ShotIndexer:
             else "chronological"
         )
 
+        levels = audio_levels(source_video_path, duration_sec) if enriched else []
         cap = cv2.VideoCapture(proxy_video_path)
         shots: list[dict[str, Any]] = []
         usable_thumbs: list[tuple[dict[str, Any], np.ndarray]] = []
@@ -415,13 +547,21 @@ class ShotIndexer:
         try:
             for idx, (s, e, btype) in enumerate(raw_shots, start=1):
                 dur = round(e - s, 3)
-                frm, luma, motion = _score_and_grab_shot_frame(cap, s, e)
+                if enriched:
+                    check_cancelled()
+                    frame_times = []
+                    frm, luma, motion = _score_and_grab_shot_frame(cap, s, e, frame_times=frame_times)
+                else:
+                    frm, luma, motion = _score_and_grab_shot_frame(cap, s, e)
                 srt_txt = " ".join(
                     c["text"] for c in cues if c["end"] >= s + 0.1 and c["start"] <= e - 0.1
                 ).strip()
-                scan_meta = _analyze_shot_clean_bounds_and_slate(cap, s, e, duration_sec, srt_txt=srt_txt)
+                scan_meta = _analyze_shot_clean_bounds_and_slate(cap, s, e, duration_sec, srt_txt=srt_txt, measure_motion=enriched)
                 is_black = luma < 12.0
-                is_too_short = dur < 1.2
+                if enriched:
+                    motion = max(motion, scan_meta.get('peak_change', 0))
+                fast_action = enriched and 0.4 <= dur < 1.2 and motion >= 6
+                is_too_short = dur < 1.2 and not fast_action
                 is_static = motion < 0.8 and dur > 1.8
                 is_outro_cta = bool(scan_meta["is_outro_cta"])
                 usable = (frm is not None) and (not is_black) and (not is_too_short) and (not is_static) and (not is_outro_cta)
@@ -452,8 +592,15 @@ class ShotIndexer:
                     "unusable_reason": u_reason,
                     "srt_text": srt_txt[:320],
                 }
+                if enriched:
+                    shot_obj.update({
+                        "change_time": scan_meta.get('change_time'),
+                        "frame_times": frame_times,
+                        "fast_action": fast_action,
+                        **shot_audio(levels, s, e),
+                    })
                 shots.append(shot_obj)
-                if usable and frm is not None:
+                if usable and frm is not None and not skip_sheets:
                     usable_thumbs.append((shot_obj, frm))
         finally:
             cap.release()
@@ -461,28 +608,21 @@ class ShotIndexer:
         if skip_sheets:
             sheet_paths = []
         else:
-            # Subsample evenly for contact sheets if a feature-length movie has > max_sheet_shots usable shots
-            if len(usable_thumbs) > max_sheet_shots:
+            if enriched:
+                sampled = _sample_shots(usable_thumbs, max_sheet_shots)
+            elif len(usable_thumbs) > max_sheet_shots:
                 step = len(usable_thumbs) / float(max_sheet_shots)
                 sampled = [usable_thumbs[int(i * step)] for i in range(max_sheet_shots)]
             else:
                 sampled = usable_thumbs
 
             if max_quality_ai:
-                sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir, grid_cols=4, grid_rows=4, cell_w=480, cell_h=270)
+                sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir, indexed=enriched, grid_cols=4, grid_rows=4, cell_w=480, cell_h=270)
             else:
-                sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir)
+                sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir, indexed=enriched)
 
-            # Write a compact human/AI-readable text index right inside shot_sheets/ for agy CLI
-            timeline_lines = []
-            for sh in shots:
-                if not sh["usable"]:
-                    continue
-                txt_part = f" | Thoại: {sh['srt_text']}" if sh["srt_text"] else ""
-                timeline_lines.append(
-                    f"{sh['shot_id']} [{sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s, motion={sh['motion_score']}]{txt_part}"
-                )
-            (sheets_dir / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
+            if not enriched:
+                _write_shot_timeline(sheets_dir, shots)
 
         catalog = {
             "schema_version": 6,
@@ -491,16 +631,25 @@ class ShotIndexer:
             "words_per_min": words_per_min,
             "detected_mode": detected_mode,
             "total_shots": len(shots),
-            "usable_shots": len(usable_thumbs),
+            "usable_shots": sum(1 for shot in shots if shot["usable"]),
             "sheet_paths": sheet_paths,
             "sheets_dir": str(sheets_dir),
             "shots": shots,
         }
+        if enriched:
+            catalog.update({
+                "catalog_signature": signature,
+                "source_stamp": source_stamp,
+                "source_video": source_video_path,
+                "proxy_video": proxy_video_path,
+                "max_quality_ai": max_quality_ai,
+                "manifest_signature": fingerprint(read_manifest(sheets_dir)) if sheet_paths else '',
+            })
         atomic_write_json(catalog_path, catalog)
         logger.info(
-            "✅ [ShotIndexer] Đã lập chỉ mục %d Atomic Shots (%d dùng được) -> %d lưới 5×5 | mode=%s (speech=%.0f%%, %.1f từ/phút)",
+            "✅ [ShotIndexer] Đã lập chỉ mục %d Atomic Shots (%d dùng được) -> %d lưới ảnh | mode=%s (speech=%.0f%%, %.1f từ/phút)",
             len(shots),
-            len(usable_thumbs),
+            catalog["usable_shots"],
             len(sheet_paths),
             detected_mode,
             speech_ratio * 100,
@@ -584,18 +733,16 @@ class ShotIndexer:
         max_total_shots: int = 150,
         max_quality_ai: bool = False,
     ) -> tuple[list[str], int]:
-        """Pack ALL usable shots from multiple videos (V1..Vn) into dense 5x5 contact sheets (0 wasted black cells!).
-
-        10 Shorts (~80-100 shots) pack into just 3-4 full 5x5 sheets instead of 10 half-empty sheets,
-        allowing Pass 1 Vision to finish in ONE fast CLI call (~60-90s, same speed as a single 30-min video!).
-        """
+        """Pack sampled per-video IDs into dense, source-labeled 4x4 or 5x5 grids."""
+        enriched = analysis_enabled()
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-        for old_f in out_path.glob("shot_sheet_*.jpg"):
-            try:
-                old_f.unlink()
-            except OSError:
-                pass
+        if not enriched:
+            for old_f in out_path.glob("shot_sheet_*.jpg"):
+                try:
+                    old_f.unlink()
+                except OSError:
+                    pass
 
         n_vids = max(1, len(kept_items))
         per_vid_cap = max(6, min(20, max_total_shots // n_vids))
@@ -613,39 +760,50 @@ class ShotIndexer:
             if not usable_shots:
                 continue
 
-            if len(usable_shots) > per_vid_cap:
+            if enriched:
+                selected = _sample_shots(usable_shots, per_vid_cap)
+            elif len(usable_shots) > per_vid_cap:
                 step = len(usable_shots) / float(per_vid_cap)
                 selected = [usable_shots[int(i * step)] for i in range(per_vid_cap)]
             else:
                 selected = usable_shots
 
-            timeline_lines.append(f"=== V{idx}: {title} ({dur_s:.1f}s) ===")
+            if not enriched:
+                timeline_lines.append(f"=== V{idx}: {title} ({dur_s:.1f}s) ===")
             cap = cv2.VideoCapture(str(media["proxy_video"]))
             try:
                 for sh in selected:
-                    frm, _luma, _motion = _score_and_grab_shot_frame(cap, sh["start"], sh["end"])
+                    if enriched:
+                        check_cancelled()
+                        times = []
+                        frm, _luma, _motion = _score_and_grab_shot_frame(cap, sh["start"], sh["end"], frame_times=times)
+                    else:
+                        frm, _luma, _motion = _score_and_grab_shot_frame(cap, sh["start"], sh["end"])
                     if frm is None:
                         continue
-                    ns_shot = dict(sh)
+                    ns_shot = dict(sh, frame_times=times, source_index=idx) if enriched else dict(sh)
                     ns_shot["shot_id"] = f"{prefix}{sh['shot_id']}"
                     packed_thumbs.append((ns_shot, frm))
-                    txt_part = f" | Thoại: {sh['srt_text'][:120]}" if sh.get("srt_text") else ""
-                    timeline_lines.append(
-                        f"  {ns_shot['shot_id']} ({sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s){txt_part}"
-                    )
+                    if not enriched:
+                        txt_part = f" | Dialogue: {sh['srt_text'][:120]}" if sh.get("srt_text") else ""
+                        timeline_lines.append(
+                            f"  {ns_shot['shot_id']} ({sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s){txt_part}"
+                        )
             finally:
                 cap.release()
-            timeline_lines.append("")
+            if not enriched:
+                timeline_lines.append("")
 
         if max_quality_ai:
-            sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path, grid_cols=4, grid_rows=4, cell_w=480, cell_h=270)
+            sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path, indexed=enriched, grid_cols=4, grid_rows=4, cell_w=480, cell_h=270)
             grid_lbl = "4×4 Full HD"
         else:
-            sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path)
+            sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path, indexed=enriched)
             grid_lbl = "5×5"
-        (out_path / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
+        if not enriched:
+            (out_path / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
         logger.info(
-            "📦 [Packed Multi-Sheets] Đã nén %d cảnh của %d video vào đúng %d lưới %s kín ô (0 ô thừa)!",
+            "📦 [Packed Multi-Sheets] Đã nén %d cảnh của %d video vào đúng %d lưới %s.",
             len(packed_thumbs),
             len(kept_items),
             len(sheet_paths),

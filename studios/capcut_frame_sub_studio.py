@@ -24,13 +24,14 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QFontDatabase,
     QFontMetrics,
+    QFontMetricsF,
     QImage,
     QLinearGradient,
     QOpenGLContext,
@@ -38,9 +39,11 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QPixmapCache,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QButtonGroup,
     QCheckBox,
     QColorDialog,
@@ -54,6 +57,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -65,11 +69,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core import canvas_library, capcut_text_animations, capcut_text_styles
 from core.canvas_backgrounds import (
     CANVAS_STYLES,
     QUICK_BG_COLORS,
     render_live_blur_bgr,
     render_style_background_bgr,
+    render_style_preview_bgr,
+    style_settings,
 )
 from core.color_grading import (
     COLOR_PRESETS,
@@ -80,6 +87,10 @@ from core.color_grading import (
     has_active_grading,
 )
 from core.bkt_db import ASPECT_RATIO_MAP, DEFAULT_FRAME_SUB_CONFIG
+from core.v2_frame_sub_renderer import title_header_colors
+
+
+SOURCE_SUBTITLE_TIP = "Phụ đề theo ngôn ngữ gốc của video. Tool bỏ qua phụ đề tiếng Việt."
 
 
 def hex_to_ass_bgr(hex_color: str, alpha: str = "00") -> str:
@@ -106,7 +117,19 @@ def _resolve_asset_path(rel_name: str) -> Path | None:
     return None
 
 
-_CAPCUT_FONTS_REGISTERED = False
+_CAPCUT_FONT_PATHS_REGISTERED: set[str] = set()
+
+
+class _CaptionImportWorker(QThread):
+    resultReady = Signal(object)
+
+    def run(self) -> None:
+        from core.capcut_caption_library import import_selected, scan_templates
+        try:
+            items = scan_templates()
+            self.resultReady.emit(import_selected(items, {item["id"] for item in items}))
+        except Exception as error:
+            self.resultReady.emit({"error": str(error)})
 
 
 def _register_capcut_fonts() -> None:
@@ -114,20 +137,51 @@ def _register_capcut_fonts() -> None:
 
     Bắt buộc gọi SAU khi QApplication đã được tạo (gọi ở module import sẽ crash Qt).
     """
-    global _CAPCUT_FONTS_REGISTERED
-    if _CAPCUT_FONTS_REGISTERED:
-        return
     from PySide6.QtWidgets import QApplication
 
     if QApplication.instance() is None:
         return
-    _CAPCUT_FONTS_REGISTERED = True
     p = _resolve_asset_path("fonts/Metropolis-Medium.ttf")
-    if p is not None:
+    paths = ([p] if p is not None else []) + list((capcut_text_styles.LIBRARY_DIR / "fonts").glob("*.*"))
+    for path in paths:
+        if str(path) in _CAPCUT_FONT_PATHS_REGISTERED:
+            continue
         try:
-            QFontDatabase.addApplicationFont(str(p))
+            if QFontDatabase.addApplicationFontFromData(path.read_bytes()) >= 0:
+                _CAPCUT_FONT_PATHS_REGISTERED.add(str(path))
         except Exception:
             pass
+
+
+def _paint_subtitle_shadow(painter: QPainter, path: QPainterPath, shadow: dict[str, Any]) -> None:
+    color = QColor(shadow["color"])
+    color.setAlphaF(shadow["alpha"])
+    outline = float(shadow.get("outline", 0))
+    blur = float(shadow.get("blur", 0))
+    if blur <= 0:
+        if outline > 0:
+            painter.strokePath(path, QPen(color, outline * 2, Qt.PenStyle.SolidLine,
+                                         Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.fillPath(path, color)
+        return
+    padding = outline + 3 * blur + 2
+    rect = path.boundingRect().adjusted(-padding, -padding, padding, padding).toAlignedRect()
+    mask = QImage(rect.width(), rect.height(), QImage.Format.Format_RGBA8888)
+    mask.fill(Qt.GlobalColor.transparent)
+    mask_painter = QPainter(mask)
+    mask_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    mask_painter.translate(-rect.left(), -rect.top())
+    if outline > 0:
+        mask_painter.strokePath(path, QPen(QColor("#FFFFFF"), outline * 2, Qt.PenStyle.SolidLine,
+                                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    mask_painter.fillPath(path, QColor("#FFFFFF"))
+    mask_painter.end()
+    rgba = np.frombuffer(mask.bits(), dtype=np.uint8).reshape(mask.height(), mask.width(), 4).copy()
+    alpha = cv2.GaussianBlur(rgba[:, :, 3], (0, 0), blur)
+    rgba[:, :, :3] = (color.red(), color.green(), color.blue())
+    rgba[:, :, 3] = np.rint(alpha.astype(np.float32) * shadow["alpha"]).astype(np.uint8)
+    image = QImage(rgba.data, mask.width(), mask.height(), rgba.strides[0], QImage.Format.Format_RGBA8888).copy()
+    painter.drawImage(QPointF(rect.left(), rect.top()), image)
 
 
 def _bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
@@ -223,6 +277,8 @@ class CapCutPreviewCanvas(QOpenGLWidget):
         self._bg_pixmap: QPixmap | None = None
         self._bg_custom_cache_path: str = ""
         self._bg_custom_pixmap: QPixmap | None = None
+        self._frame_key = None
+        self._frame_pixmap: QPixmap | None = None
         self._video_cap: cv2.VideoCapture | None = None
         self._video_total_frames: int = 0
         self._video_cur_frame: int = 0
@@ -268,11 +324,13 @@ class CapCutPreviewCanvas(QOpenGLWidget):
         self._part_rect = QRectF()
         self._video_box = QRectF()
         self._word_tick = 0
+        self._word_progress = 0.0
+        self._subtitle_anim_anchor = time.monotonic()
         self._cpu_preview_sig_cache: tuple | None = None
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._tick_karaoke)
-        self._anim_timer.setInterval(520)
+        self._sync_caption_timer()
 
         self._video_timer = QTimer(self)
         self._video_timer.timeout.connect(self._tick_video_frame)
@@ -288,8 +346,7 @@ class CapCutPreviewCanvas(QOpenGLWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self._anim_timer.isActive():
-            self._anim_timer.start()
+        self._sync_caption_timer()
         if self._video_playing and self._video_cap is not None and not self._video_timer.isActive():
             self._play_anchor_time = time.monotonic()
             self._play_anchor_frame = self._video_cur_frame
@@ -310,7 +367,7 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             c.get("cg_sharpen", 0), c.get("cg_vignette", 0), c.get("capcut_filter", ""),
             c.get("capcut_filter_intensity", 100), str(c.get("hsl") or {}),
             c.get("aspect_ratio", "9:16"), c.get("bg_mode", "blur"), c.get("bg_blur_strength", 24),
-            c.get("bg_style", "neon_purple"), c.get("bg_image_path", ""), c.get("bg_color", "#0B0F17"),
+            style_settings(c), c.get("bg_image_path", ""), c.get("bg_color", "#0B0F17"),
         )
 
     def _release_video(self) -> None:
@@ -413,11 +470,9 @@ class CapCutPreviewCanvas(QOpenGLWidget):
         if has_active_grading(self.cfg):
             graded = apply_color_grading_preview_bgr(self._raw_bgr, self.cfg)
             self._graded_pixmap = _bgr_to_qpixmap(graded)
-            bg_src = graded
         else:
             self._graded_pixmap = self._orig_pixmap
-            bg_src = self._raw_bgr
-        self._recompute_bg_pixmap(bg_src)
+        self._recompute_bg_pixmap()
 
     def _has_frame(self) -> bool:
         if self._gpu_ok:
@@ -428,22 +483,21 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             )
         return self._raw_bgr is not None
 
-    def _recompute_bg_pixmap(self, bg_src: np.ndarray | None = None) -> None:
+    def _recompute_bg_pixmap(self) -> None:
         mode = str(self.cfg.get("bg_mode") or "blur")
         ar = str(self.cfg.get("aspect_ratio") or "9:16")
         cw, ch = ASPECT_RATIO_MAP.get(ar, (1080, 1920))
         bw = 260
         bh = max(64, int(round(bw * (float(ch) / max(1.0, float(cw))))))
         if mode == "blur":
-            src = bg_src if bg_src is not None else self._raw_bgr
+            src = self._raw_bgr
             if src is not None:
                 strength = int(self.cfg.get("bg_blur_strength", 24))
                 self._bg_pixmap = _bgr_to_qpixmap(render_live_blur_bgr(src, bw, bh, strength))
             else:
                 self._bg_pixmap = None
         elif mode == "style":
-            skey = str(self.cfg.get("bg_style") or "neon_purple")
-            self._bg_pixmap = _bgr_to_qpixmap(render_style_background_bgr(skey, bw, bh))
+            self._bg_pixmap = _bgr_to_qpixmap(self._style_preview(cw, ch))
         elif mode == "image":
             img_p = str(self.cfg.get("bg_image_path") or "")
             if img_p and os.path.isfile(img_p):
@@ -457,6 +511,31 @@ class CapCutPreviewCanvas(QOpenGLWidget):
                 self._bg_pixmap = None
         else:
             self._bg_pixmap = None
+
+    def _style_preview(self, cw: int, ch: int) -> np.ndarray:
+        key = f"style:{style_settings(self.cfg)}:{cw}x{ch}"
+        if key != self._gpu_static_bg_key or self._gpu_static_bg_bgr is None:
+            try:
+                self._gpu_static_bg_bgr = render_style_preview_bgr(self.cfg, cw, ch)
+            except OSError:
+                self._gpu_static_bg_bgr = np.zeros((ch // 3, cw // 3, 3), np.uint8)
+            self._gpu_static_bg_key = key
+        return self._gpu_static_bg_bgr
+
+    def _frame_preview(self, cw: int, ch: int) -> QPixmap | None:
+        key = str(self.cfg.get("frame_overlay") or "")
+        if self._frame_key != (key, cw, ch):
+            self._frame_key = (key, cw, ch)
+            self._frame_pixmap = None
+            if key:
+                try:
+                    frame = canvas_library.load_image(key, cw, ch, frame=True)
+                except (OSError, ValueError):
+                    return None
+                pixels = frame.tobytes()
+                img = QImage(pixels, cw, ch, cw * 4, QImage.Format.Format_RGBA8888)
+                self._frame_pixmap = QPixmap.fromImage(img)
+        return self._frame_pixmap
 
     def _tick_video_frame(self) -> None:
         if self._video_cap is None or not self._video_playing:
@@ -548,13 +627,117 @@ class CapCutPreviewCanvas(QOpenGLWidget):
         self._crop_mode = bool(enabled)
         self.update()
 
+    def _paint_capcut_word_animation(self, painter: QPainter, canvas: QRectF, scale_px: float) -> None:
+        words_per_line = max(1, min(6, int(self.cfg.get("sub_words_per_line") or 2)))
+        animation = capcut_text_animations.get_animation(str(self.cfg.get("sub_capcut_animation") or ""))
+        if animation is not None:
+            words_per_line = animation.get("words_per_page") or words_per_line
+        group_index = (self._word_tick // words_per_line) * words_per_line
+        words = self.SAMPLE_WORDS[group_index:group_index + words_per_line]
+        if self.cfg.get("sub_uppercase", False):
+            words = [word.upper() for word in words]
+        active = self._word_tick - group_index
+        size = max(24, min(160, int(self.cfg.get("sub_font_size") or 88)))
+        font = QFont(str(self.cfg.get("sub_font") or "Arial Black"))
+        font.setWeight(QFont.Weight.Normal if capcut_text_styles.font_path(self.cfg) else QFont.Weight.Black)
+        font.setPixelSize(size)
+        metrics = QFontMetricsF(font)
+        widths = [metrics.horizontalAdvance(word) for word in words]
+        pop_scale = capcut_text_animations.peak_scale(self.cfg)
+        outline_width = max(0, float(self.cfg.get("sub_outline_width", 4))) * 1.35
+        safe_width = float(self.cfg.get("canvas_width") or 1080) - 96 - 2 * outline_width * pop_scale
+        centers, fit = capcut_text_animations.word_layout(widths, metrics.horizontalAdvance(" "), safe_width, pop_scale)
+        y = canvas.top() + float(self.cfg.get("sub_y_pct") or 76) * canvas.height() / 100
+        shadows = capcut_text_styles.shadow_layers(self.cfg)
+        imported_style = capcut_text_styles.get_style(str(self.cfg.get("sub_capcut_style") or ""))
+        for index, (word, center) in enumerate(zip(words, centers)):
+            if index > active:
+                continue
+            scale, opacity = capcut_text_animations.word_transform(self.cfg, self._word_progress) if index == active else (1.0, 1.0)
+            path = QPainterPath()
+            path.addText(0, 0, font, word)
+            bounds = path.boundingRect()
+            path.translate(-bounds.center().x(), -bounds.center().y())
+            painter.save()
+            painter.translate(canvas.center().x() + center * scale_px, y)
+            painter.scale(scale_px, scale_px)
+            painter.setOpacity(opacity)
+            for shadow in shadows:
+                painter.save()
+                painter.translate(shadow["dx"], shadow["dy"])
+                painter.scale(fit * scale, fit * scale)
+                _paint_subtitle_shadow(painter, path, shadow)
+                painter.restore()
+            if self.cfg.get("sub_shadow", True) and imported_style is None:
+                painter.save()
+                painter.translate(4, 4)
+                painter.scale(fit * scale, fit * scale)
+                painter.fillPath(path, QColor(0, 0, 0, 128))
+                painter.restore()
+            painter.scale(fit * scale, fit * scale)
+            if outline_width > 0:
+                painter.strokePath(path, QPen(QColor(self.cfg.get("sub_outline_color") or "#000000"),
+                                             outline_width * 2, Qt.PenStyle.SolidLine,
+                                             Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            color = self.cfg.get("sub_active_color") if index == active else self.cfg.get("sub_text_color")
+            painter.fillPath(path, QColor(color or "#FFFFFF"))
+            painter.restore()
+
+    def _paint_caption_scene(self, painter: QPainter, canvas: QRectF) -> None:
+        from core.capcut_caption_scene import CaptionScene
+        signature = repr({key: value for key, value in self.cfg.items()
+                          if key.startswith("sub_") or key in ("canvas_width", "canvas_height")})
+        try:
+            if signature != getattr(self, "_caption_scene_signature", None):
+                words = [{"start": index * 0.52, "end": (index + 1) * 0.52, "text": word}
+                         for index, word in enumerate(self.SAMPLE_WORDS)]
+                cues = [{"start": 0, "end": len(words) * 0.52,
+                         "text": " ".join(self.SAMPLE_WORDS), "words": words}]
+                self._caption_scene = CaptionScene(self.cfg, cues)
+                self._caption_scene_signature = signature
+            scene = self._caption_scene
+            top, height = scene.overlay_region()
+            frame = scene.frame((self._word_tick + self._word_progress) * 0.52, top, height)
+            image = QImage(frame.tobytes(), frame.width, frame.height, frame.width * 4, QImage.Format.Format_RGBA8888).copy()
+            target = QRectF(canvas.left(), canvas.top() + top * canvas.height() / scene.height,
+                            canvas.width(), height * canvas.height() / scene.height)
+            painter.drawImage(target, image)
+            self._caption_scene_error = ""
+        except (OSError, ValueError, KeyError) as error:
+            self._caption_scene_error = str(error)
+            painter.setPen(QColor("#EF4444"))
+            painter.drawText(canvas, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter, str(error))
+
+    def _sync_caption_timer(self) -> None:
+        if not self.cfg.get("sub_enabled", True):
+            self._anim_timer.stop()
+            return
+        animation = str(self.cfg.get("sub_capcut_animation") or "")
+        animated = capcut_text_styles.scene_style(self.cfg) or capcut_text_animations.get_animation(animation)
+        self._anim_timer.setInterval(33 if animated else 520)
+        if self.isVisible() and not self._anim_timer.isActive():
+            self._anim_timer.start()
+
     def _tick_karaoke(self) -> None:
-        self._word_tick = (self._word_tick + 1) % len(self.SAMPLE_WORDS)
+        if capcut_text_styles.scene_style(self.cfg) or capcut_text_animations.get_animation(str(self.cfg.get("sub_capcut_animation") or "")):
+            elapsed = time.monotonic() - self._subtitle_anim_anchor
+            self._word_tick = int(elapsed / 0.52) % len(self.SAMPLE_WORDS)
+            self._word_progress = (elapsed % 0.52) / 0.52
+        else:
+            self._word_tick = (self._word_tick + 1) % len(self.SAMPLE_WORDS)
         self.update()
 
     def set_config(self, cfg: dict[str, Any]) -> None:
         previous_turns = self.cfg.get("video_quarter_turns", 0)
+        previous_animation = self.cfg.get("sub_capcut_animation", "")
+        previous_style = self.cfg.get("sub_capcut_style", "")
         self.cfg.update(cfg or {})
+        animation_key = str(self.cfg.get("sub_capcut_animation") or "")
+        self._sync_caption_timer()
+        if animation_key != previous_animation or self.cfg.get("sub_capcut_style", "") != previous_style:
+            self._subtitle_anim_anchor = time.monotonic()
+            self._word_tick = 0
+            self._word_progress = 0.0
         self.cfg["video_quarter_turns"] = int(cfg.get("video_quarter_turns") or 0) % 4
         if self._unrotated_frame is not None and previous_turns != self.cfg["video_quarter_turns"]:
             self._set_raw_frame(self._unrotated_frame)
@@ -1107,7 +1290,6 @@ class CapCutPreviewCanvas(QOpenGLWidget):
 
         sw, sh = self._src_size
         has_frame = bool(sw > 0 and sh > 0)
-        src_aspect = float(sw) / float(sh) if has_frame else (16.0 / 9.0)
         # Bước làm nét tương đương frame preview 640px như công thức CPU trước đây
         if sw >= sh:
             step_x = 1.2 / 640.0
@@ -1140,20 +1322,9 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             bg_color = (qc.redF(), qc.greenF(), qc.blueF())
             bg_mode = 2
         elif bg_mode_raw == "style":
-            skey = str(cfg.get("bg_style") or "neon_purple")
-            bw = 260
-            bh = max(64, int(round(bw * (float(ch) / max(1.0, float(cw))))))
-            key = f"style:{skey}:{bw}x{bh}"
-            if key != self._gpu_static_bg_key:
-                try:
-                    bgr = render_style_background_bgr(skey, bw, bh)
-                except Exception:
-                    bgr = None
-                self._gpu_static_bg_key = key
-                self._gpu_static_bg_bgr = bgr
-            if self._gpu_static_bg_bgr is not None:
-                bg_tex, bg_tex_aspect = self._gpu.get_static_bg_texture(key, self._gpu_static_bg_bgr)
-                bg_mode = 3
+            bgr = self._style_preview(cw, ch)
+            bg_tex, bg_tex_aspect = self._gpu.get_static_bg_texture(self._gpu_static_bg_key, bgr)
+            bg_mode = 3
         elif bg_mode_raw == "image":
             img_p = str(cfg.get("bg_image_path") or "")
             key = ""
@@ -1171,7 +1342,10 @@ class CapCutPreviewCanvas(QOpenGLWidget):
                 bg_tex, bg_tex_aspect = self._gpu.get_static_bg_texture(key, self._gpu_static_bg_bgr)
                 bg_mode = 3
         else:  # blur
-            bg_mode = 0 if has_frame else 4
+            if has_frame:
+                strength = int(cfg.get("bg_blur_strength", 24) or 24)
+                bg_tex, bg_tex_aspect = self._gpu.get_live_bg_texture(cw, ch, strength)
+                bg_mode = 3
 
         split_on = bool(self._split_compare and has_frame)
         split_x = crect.left() + crect.width() * self._split_ratio
@@ -1192,8 +1366,6 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             "lut_tex": grade.pop("_lut_tex", 0),
             "bg_mode": bg_mode,
             "bg_color": bg_color,
-            "bg_blur": float(max(4, min(80, int(cfg.get("bg_blur_strength", 24) or 24)))),
-            "src_aspect": src_aspect,
             "bg_tex": bg_tex,
             "bg_tex_aspect": bg_tex_aspect,
         }
@@ -1331,6 +1503,10 @@ class CapCutPreviewCanvas(QOpenGLWidget):
         clip_path.addRect(crect)
         p.setClipPath(clip_path)
 
+        frame = self._frame_preview(cw, ch)
+        if frame is not None:
+            p.drawPixmap(crect, frame, QRectF(frame.rect()))
+
         # Split compare divider + labels (video đã được GPU/CPU tách 2 nửa)
         has_any_frame = self._raw_bgr is not None or (self._gpu_ok and self._src_size[0] > 0)
         if self._split_compare and has_any_frame:
@@ -1362,6 +1538,7 @@ class CapCutPreviewCanvas(QOpenGLWidget):
 
         self._title_rect = QRectF()
         hstyle = str(self.cfg.get("part_header_style") or "white_pill").strip().lower()
+        title_background, title_foreground = title_header_colors(self.cfg)
         is_sharp = (hstyle == "sharp_sync")
         is_combined = str(self.cfg.get("part_layout_mode") or "combined").strip().lower() == "combined"
         p_fmt = str(self.cfg.get("part_badge_fmt") or ("part" if is_sharp else "Part"))
@@ -1398,29 +1575,31 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             self._title_rect = hrect_t
             rad_h = max(5.0, h_fsize * 0.44)
             if hstyle in ("sharp_sync", "rounded_custom"):
-                p.setBrush(QColor(str(self.cfg.get("part_header_bg_color") or "#056ED9")))
+                p.setBrush(QColor(title_background))
                 p.setPen(QPen(QColor("#34D399"), 2.0) if self._drag_mode == "title" else Qt.PenStyle.NoPen)
                 if is_sharp:
                     p.drawRect(hrect_t)
                 else:
                     p.drawRoundedRect(hrect_t, rad_h, rad_h)
-                p.setPen(QColor(str(self.cfg.get("part_header_text_color") or "#FFFFFF")))
+                p.setPen(QColor(title_foreground))
             elif hstyle == "white_pill":
-                p.setBrush(QColor("#FFFFFF"))
+                p.setBrush(QColor(title_background))
                 p.setPen(QPen(QColor("#34D399"), 2.0) if self._drag_mode == "title" else Qt.PenStyle.NoPen)
                 p.drawRoundedRect(hrect_t, rad_h, rad_h)
-                p.setPen(QColor("#000000"))
+                p.setPen(QColor(title_foreground))
             elif hstyle == "dark_pill":
-                p.setBrush(QColor(15, 23, 42, 228))
+                background_color = QColor(title_background)
+                background_color.setAlpha(228)
+                p.setBrush(background_color)
                 p.setPen(QPen(QColor("#34D399") if self._drag_mode == "title" else QColor("#38BDF8"), 1.6))
                 p.drawRoundedRect(hrect_t, rad_h, rad_h)
-                p.setPen(QColor("#F8FAFC"))
+                p.setPen(QColor(title_foreground))
             else:
                 if self._drag_mode == "title":
                     p.setPen(QPen(QColor("#34D399"), 1.5, Qt.PenStyle.DashLine))
                     p.setBrush(Qt.BrushStyle.NoBrush)
                     p.drawRect(hrect_t)
-                p.setPen(QColor(str(self.cfg.get("part_header_text_color") or "#FFFFFF")))
+                p.setPen(QColor(title_foreground))
             p.drawText(hrect_t, Qt.AlignmentFlag.AlignCenter, sample_title)
 
         # 3b. Draggable AutoTT Part Badge (`Part 1` / `part1` / `#1`) — Exact Pixel Size WYSIWYG!
@@ -1449,11 +1628,19 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             p.setPen(QColor(str(self.cfg.get("part_badge_text_color") or "#FFFFFF")))
             p.drawText(prect, Qt.AlignmentFlag.AlignCenter, p_lbl)
 
-        # 4. Animated Karaoke Subtitles — Exact Pixel Size (`setPixelSize`) 100% matching FFmpeg libass!
-        if self.cfg.get("sub_enabled", True):
+        # 4. Imported caption animation or the existing karaoke preview.
+        animation = capcut_text_animations.get_animation(str(self.cfg.get("sub_capcut_animation") or ""))
+        scene = capcut_text_styles.scene_style(self.cfg)
+        if self.cfg.get("sub_enabled", True) and scene is not None:
+            self._paint_caption_scene(p, crect)
+        if self.cfg.get("sub_enabled", True) and scene is None and animation is not None:
+            self._paint_capcut_word_animation(p, crect, scale_px)
+        if self.cfg.get("sub_enabled", True) and scene is None and animation is None:
             wpl = max(1, min(4, int(self.cfg.get("sub_words_per_line", 2))))
             group_idx = (self._word_tick // wpl) * wpl
             line_words = self.SAMPLE_WORDS[group_idx : group_idx + wpl] or self.SAMPLE_WORDS[:wpl]
+            if self.cfg.get("sub_uppercase", False):
+                line_words = [word.upper() for word in line_words]
             active_in_line = self._word_tick - group_idx
 
             sy = crect.top() + (self._num(self.cfg.get("sub_y_pct", 76), 76.0) / 100.0) * crect.height()
@@ -1464,6 +1651,8 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             active_col = QColor(str(self.cfg.get("sub_active_color") or "#FFE600"))
             outline_col = QColor(str(self.cfg.get("sub_outline_color") or "#000000"))
             outline_w = max(0.0, float(self.cfg.get("sub_outline_width", 4)) * scale_px * 1.35)
+            shadow_layers = capcut_text_styles.shadow_layers(self.cfg)
+            has_capcut_style = capcut_text_styles.get_style(str(self.cfg.get("sub_capcut_style") or "")) is not None
 
             space_px = max(4.0, base_fs * 0.32)
             word_metrics: list[tuple[str, QFont, float, bool]] = []
@@ -1471,7 +1660,7 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             for wi, word in enumerate(line_words):
                 is_act = (wi == active_in_line)
                 wf = QFont(font_fam)
-                wf.setWeight(QFont.Weight.Black)
+                wf.setWeight(QFont.Weight.Normal if capcut_text_styles.font_path(self.cfg) else QFont.Weight.Black)
                 wf.setPixelSize(max(9, int(round(base_fs * (pop_scale if is_act else 1.0)))))
                 ww = float(QFontMetrics(wf).horizontalAdvance(word))
                 word_metrics.append((word, wf, ww, is_act))
@@ -1483,7 +1672,15 @@ class CapCutPreviewCanvas(QOpenGLWidget):
                 fm_w = QFontMetrics(wf)
                 baseline_y = sy + fm_w.ascent() / 2.5
                 tpath.addText(cur_x, baseline_y, wf, word)
-                if self.cfg.get("sub_shadow", True):
+                for shadow in shadow_layers:
+                    p.save()
+                    factor = scale_px * (pop_scale if is_act else 1.0)
+                    p.translate(shadow["dx"] * factor, shadow["dy"] * factor)
+                    scaled_shadow = dict(shadow, blur=shadow.get("blur", 0) * factor,
+                                         outline=shadow.get("outline", 0) * factor)
+                    _paint_subtitle_shadow(p, tpath, scaled_shadow)
+                    p.restore()
+                if self.cfg.get("sub_shadow", True) and not has_capcut_style:
                     p.save()
                     p.translate(2, 2)
                     p.fillPath(tpath, QColor(0, 0, 0, 175))
@@ -1571,6 +1768,124 @@ class CapCutPreviewCanvas(QOpenGLWidget):
             p.drawRoundedRect(QRectF(hx, hy, tw, th), 6.0, 6.0)
             p.setPen(QColor(248, 250, 252))
             p.drawText(QRectF(hx, hy, tw, th), Qt.AlignmentFlag.AlignCenter, self._hud_text)
+
+
+class _PatternTile(QAbstractButton):
+    """A keyboard-accessible square swatch with its own selection indicator."""
+
+    def __init__(self, style: dict[str, str], parent: QWidget):
+        super().__init__(parent)
+        self.key = style["key"]
+        self.category = style["category"]
+        self.setCheckable(True)
+        self.setToolTip(style["label"])
+        self.setAccessibleName(style["label"])
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.thumbnail = QPixmapCache.find("canvas:" + self.key)
+
+    def load_thumbnail(self) -> None:
+        try:
+            self.thumbnail = _bgr_to_qpixmap(render_style_background_bgr(self.key, 128, 128))
+        except OSError as exc:
+            self.thumbnail = QPixmap()
+            self.setToolTip(str(exc))
+            self.setEnabled(False)
+            self.update()
+            return
+        QPixmapCache.insert("canvas:" + self.key, self.thumbnail)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        frame = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        path = QPainterPath()
+        path.addRoundedRect(frame, 7, 7)
+        painter.setClipPath(path)
+        if self.thumbnail is None or self.thumbnail.isNull():
+            painter.fillRect(frame, QColor("#243444"))
+            if not self.isEnabled():
+                painter.setPen(QColor("#FFB96E"))
+                painter.drawText(frame, Qt.AlignmentFlag.AlignCenter, "!")
+        else:
+            painter.drawPixmap(self.rect(), self.thumbnail)
+        painter.setClipping(False)
+        selected = self.isChecked()
+        border = "#43E3BF" if selected else "#B3CCDD" if self.underMouse() or self.hasFocus() else "#33FFFFFF"
+        painter.setPen(QPen(QColor(border), 2 if selected else 1))
+        painter.drawPath(path)
+        if selected:
+            center = QPointF(frame.right() - 10, frame.bottom() - 10)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#43E3BF"))
+            painter.drawEllipse(center, 8, 8)
+            painter.setPen(QPen(QColor("#06251F"), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawPolyline([center + QPointF(-3, 0), center + QPointF(-1, 2), center + QPointF(4, -3)])
+
+
+class _PatternGallery(QWidget):
+    selected = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.group = QButtonGroup(self)
+        self.tiles = {}
+        for style in CANVAS_STYLES:
+            self.add_style(style)
+        self.group.buttonClicked.connect(lambda tile: self.selected.emit(tile.key))
+        self._visible_tiles = list(self.tiles.values())
+        # Draw one thumbnail per event-loop turn, only while the gallery is on screen.
+        self._loader = QTimer(self)
+        self._loader.timeout.connect(self._load_next)
+
+    def add_style(self, style: dict[str, str]) -> None:
+        tile = _PatternTile(style, self)
+        self.tiles[tile.key] = tile
+        self.group.addButton(tile)
+
+    def filter_category(self, category: str) -> None:
+        self._visible_tiles = []
+        for tile in self.tiles.values():
+            show = not category or category == tile.category
+            tile.setVisible(show)
+            if show:
+                self._visible_tiles.append(tile)
+        self._arrange()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._arrange()
+
+    def hideEvent(self, event) -> None:
+        self._loader.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._arrange()
+
+    def _arrange(self) -> None:
+        gap = 6
+        columns = 10 if self.width() >= 440 else 9
+        if len(self._visible_tiles) <= 12 or self.width() < 370:
+            columns = 6
+        side = min(72, max(1, (self.width() + gap) // columns - gap))
+        for index, tile in enumerate(self._visible_tiles):
+            row, col = divmod(index, columns)
+            tile.setGeometry(col * (side + gap), row * (side + gap), side, side)
+        rows = (len(self._visible_tiles) + columns - 1) // columns
+        self.setFixedHeight(max(0, rows * (side + gap) - gap))
+        if self.isVisible():
+            self._loader.start(0)
+
+    def _load_next(self) -> None:
+        for tile in self._visible_tiles:
+            if tile.thumbnail is None:
+                tile.load_thumbnail()
+                return
+        self._loader.stop()
 
 
 class CapCutFrameSubStudioWidget(QWidget):
@@ -1701,6 +2016,7 @@ class CapCutFrameSubStudioWidget(QWidget):
 
         gb_frame = QGroupBox("📐 Khung Hình Video")
         fl = QFormLayout(gb_frame)
+        self._frame_form = fl
         fl.setContentsMargins(8, 12, 8, 8)
         fl.setHorizontalSpacing(8)
         fl.setVerticalSpacing(7)
@@ -1721,7 +2037,7 @@ class CapCutFrameSubStudioWidget(QWidget):
 
         self.cmb_bg = _fit_combo(QComboBox())
         self.cmb_bg.addItem("🌫️ Làm mờ video (CapCut Blur)", "blur")
-        self.cmb_bg.addItem("🖼️ Mẫu nền phong cách (12 mẫu CapCut)", "style")
+        self.cmb_bg.addItem(f"Hoa văn ({len(CANVAS_STYLES)} mẫu)", "style")
         self.cmb_bg.addItem("🎨 Màu nền tùy chọn (Color)", "color")
         self.cmb_bg.addItem("📂 Ảnh nền riêng (.jpg/.png)", "image")
         self.cmb_bg.addItem("⬛ Nền đen thuần", "black")
@@ -1737,7 +2053,21 @@ class CapCutFrameSubStudioWidget(QWidget):
         self.btn_bg_img.setStyleSheet("padding: 4px 8px; font-size: 11.5px;")
         self.btn_bg_img.clicked.connect(self._pick_bg_image)
         bg_row.addWidget(self.btn_bg_img)
+        self.btn_add_art = QPushButton("＋ Thêm")
+        self.btn_add_art.setStyleSheet("color:#7CE6CC; border-color:#298671; padding:4px 10px; font-weight:600;")
+        self.btn_add_art.setToolTip(
+            "Chọn một hoặc nhiều ảnh từ máy. Ảnh thường làm nền, ảnh có vùng trong suốt làm khung phủ."
+        )
+        self.btn_add_art.clicked.connect(self._import_art)
+        bg_row.addWidget(self.btn_add_art)
         fl.addRow("Kiểu nền:", bg_row)
+
+        self.cmb_frame_overlay = _fit_combo(QComboBox())
+        self.cmb_frame_overlay.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.cmb_frame_overlay.addItem("Không dùng khung", "")
+        self.cmb_frame_overlay.setToolTip("Khung phủ nằm trên video, bên dưới các lớp chữ.")
+        self.cmb_frame_overlay.currentIndexChanged.connect(self._on_controls_changed)
+        fl.addRow("Khung phủ:", self.cmb_frame_overlay)
 
         # CapCut Blur Levels + Slider (shown when bg_mode == blur)
         self.bg_blur_box = QWidget()
@@ -1775,24 +2105,52 @@ class CapCutFrameSubStudioWidget(QWidget):
         sw_row.addStretch()
         fl.addRow("Màu nhanh:", self.bg_color_swatches)
 
-        # 12 CapCut-Style Canvas Background Templates Grid (shown when bg_mode == style)
         self.bg_style_box = QWidget()
-        self.bg_style_box.setStyleSheet("background: transparent;")
-        sg = QGridLayout(self.bg_style_box)
+        self.bg_style_box.setObjectName("patternPanel")
+        self.bg_style_box.setStyleSheet("QWidget#patternPanel { background: transparent; }")
+        sg = QVBoxLayout(self.bg_style_box)
         sg.setContentsMargins(0, 0, 0, 0)
-        sg.setSpacing(4)
-        self._bg_style_btns: dict[str, QPushButton] = {}
-        for idx, st_info in enumerate(CANVAS_STYLES):
-            sk = st_info["key"]
-            sb = QPushButton(st_info["label"])
-            sb.setCheckable(True)
-            sb.setMinimumWidth(0)
-            sb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            sb.setStyleSheet(f"border-left: 3px solid {st_info['swatch']}; padding:3px 4px; font-size:10.5px; text-align:left;")
-            sb.clicked.connect(lambda _=False, k=sk: self._set_bg_style(k))
-            sg.addWidget(sb, idx // 2, idx % 2)
-            self._bg_style_btns[sk] = sb
-        fl.addRow("Mẫu nền:", self.bg_style_box)
+        sg.setSpacing(7)
+        header = QHBoxLayout()
+        self.lbl_bg_style = QLabel()
+        self.lbl_bg_style.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_bg_style.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_bg_style.setStyleSheet("color:#88e6cf; font-weight:600;")
+        header.addWidget(self.lbl_bg_style, 1)
+        self.cmb_bg_category = QComboBox()
+        self.cmb_bg_category.setAccessibleName("Lọc nhóm hoa văn")
+        self.cmb_bg_category.addItem("Tất cả", "")
+        for category in dict.fromkeys(item["category"] for item in CANVAS_STYLES):
+            self.cmb_bg_category.addItem(category, category)
+        header.addWidget(self.cmb_bg_category)
+        sg.addLayout(header)
+        self.bg_gallery = _PatternGallery()
+        self.bg_gallery.selected.connect(self._set_bg_style)
+        self.cmb_bg_category.currentIndexChanged.connect(
+            lambda: self.bg_gallery.filter_category(self.cmb_bg_category.currentData())
+        )
+        self._add_library_items(canvas_library.library_files())
+        sg.addWidget(self.bg_gallery)
+        adjustments = QHBoxLayout()
+        self.sld_bg_zoom = self._make_slider(100, 250, 100)
+        self.sld_bg_dim = self._make_slider(0, 80, 0)
+        self.lbl_bg_zoom, self.lbl_bg_dim = QLabel(), QLabel()
+        for label, slider, value in (
+            ("Phóng nền", self.sld_bg_zoom, self.lbl_bg_zoom),
+            ("Làm tối", self.sld_bg_dim, self.lbl_bg_dim),
+        ):
+            slider.setAccessibleName(label)
+            adjustments.addWidget(QLabel(label))
+            adjustments.addWidget(self._wrap_slider(slider, value), 1)
+        reset_style = QPushButton("↺")
+        reset_style.setFixedWidth(28)
+        reset_style.setStyleSheet("padding: 1px; font-size: 16px;")
+        reset_style.setToolTip("Đặt lại độ phóng và độ tối của nền")
+        reset_style.setAccessibleName(reset_style.toolTip())
+        reset_style.clicked.connect(self._reset_bg_adjustments)
+        adjustments.addWidget(reset_style)
+        sg.addLayout(adjustments)
+        fl.addRow(self.bg_style_box)
 
         fit_row = QHBoxLayout()
         fit_row.setSpacing(4)
@@ -1802,7 +2160,8 @@ class CapCutFrameSubStudioWidget(QWidget):
             ("🔲 Vừa ngang 100%", "fit_width"),
         ):
             fb = QPushButton(f_lbl)
-            fb.setStyleSheet("padding:3px 5px; font-size:11px;")
+            fb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            fb.setStyleSheet("padding:3px 1px; font-size:11px;")
             fb.clicked.connect(lambda _=False, m=f_mode: self._apply_quick_fit_preset(m))
             fit_row.addWidget(fb, 1)
         fl.addRow("Khớp nhanh:", fit_row)
@@ -1835,7 +2194,7 @@ class CapCutFrameSubStudioWidget(QWidget):
 
         self.lbl_crop_info = QLabel("Trái 0% • Phải 0% • Trên 0% • Dưới 0%")
         self.lbl_crop_info.setStyleSheet("color:#FBBF24; font-size:11px; background:transparent;")
-        self.lbl_crop_info.setWordWrap(True)
+        self.lbl_crop_info.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         fl.addRow("Cắt viền:", self.lbl_crop_info)
         crop_row = QHBoxLayout()
         self.crop_aspect = QComboBox()
@@ -1893,12 +2252,14 @@ class CapCutFrameSubStudioWidget(QWidget):
         self.btn_head_bg.setStyleSheet("padding:4px 8px; font-size:11.5px;")
         self.btn_head_bg.clicked.connect(lambda: self._pick_color("part_header_bg_color"))
         hbg_row.addWidget(self.btn_head_bg, 1)
+        self._head_bg_buttons = [self.btn_head_bg]
         for hx in ("#056ED9", "#FF2D55", "#000000", "#FFFFFF", "#FACC15"):
             sw = QPushButton()
             sw.setFixedSize(20, 20)
             sw.setStyleSheet(f"background:{hx}; border:1px solid #64748B; border-radius:4px;")
             sw.clicked.connect(lambda _=False, h=hx: self._set_part_color("part_header_bg_color", h))
             hbg_row.addWidget(sw)
+            self._head_bg_buttons.append(sw)
         hl.addRow("Màu nền:", hbg_row)
 
         hfg_row = QHBoxLayout()
@@ -1960,7 +2321,8 @@ class CapCutFrameSubStudioWidget(QWidget):
         pl.addRow(self.part_pos_box)
 
         self.edt_part_fmt = QLineEdit()
-        self.edt_part_fmt.setPlaceholderText("VD: Part , Phần , part, Tập ...")
+        self.edt_part_fmt.setPlaceholderText("VD: Part, #, Phần, part, Tập")
+        self.edt_part_fmt.setToolTip("Tool tự thêm số thứ tự. Nhập # để hiện #1, #2 hoặc Part để hiện Part 1, Part 2.")
         self.edt_part_fmt.textChanged.connect(self._on_controls_changed)
         pl.addRow("Chữ nhãn:", self.edt_part_fmt)
 
@@ -2025,19 +2387,67 @@ class CapCutFrameSubStudioWidget(QWidget):
         sub_lay.setContentsMargins(8, 8, 8, 8)
         sub_lay.setSpacing(10)
 
-        gb_sub = QGroupBox("🎤 Sub Nhảy Karaoke")
+        gb_sub_templates = QGroupBox("Mẫu phụ đề CapCut")
+        template_layout = QVBoxLayout(gb_sub_templates)
+        template_layout.setContentsMargins(10, 14, 10, 10)
+        template_layout.setSpacing(8)
+        self.chk_sub = QCheckBox("Bật phụ đề gốc")
+        self.chk_sub.setToolTip(SOURCE_SUBTITLE_TIP)
+        self.chk_sub.toggled.connect(self._on_controls_changed)
+        template_layout.addWidget(self.chk_sub)
+
+        self.cmb_sub_style = _fit_combo(QComboBox())
+        self.cmb_sub_style.setAccessibleName("Chọn mẫu phụ đề")
+        self.cmb_sub_style.setMinimumHeight(34)
+        self.cmb_sub_style.setMaxVisibleItems(12)
+        self.cmb_sub_style.addItem("Tùy chỉnh · Karaoke của tool", "")
+        for style in capcut_text_styles.list_styles():
+            self.cmb_sub_style.addItem(style["label"], style["id"])
+        self.cmb_sub_style.currentIndexChanged.connect(self._on_controls_changed)
+        template_layout.addWidget(self.cmb_sub_style)
+
+        template_actions = QHBoxLayout()
+        template_actions.setSpacing(6)
+        self.btn_choose_sub_template = QPushButton("Chọn mẫu phụ đề ▾")
+        self.btn_choose_sub_template.setMinimumHeight(34)
+        self.btn_choose_sub_template.setToolTip("Mở danh sách mẫu. Chọn mẫu để xem chuyển động ngay trên khung preview.")
+        self.btn_choose_sub_template.clicked.connect(self.cmb_sub_style.showPopup)
+        template_actions.addWidget(self.btn_choose_sub_template, 1)
+        self.btn_scan_sub_templates = QPushButton("↻ Quét mẫu")
+        self.btn_scan_sub_templates.setToolTip("Quét toàn bộ mẫu phụ đề đã tải trong CapCut. Đối chiếu ID, dữ liệu nguồn và tài nguyên thư viện.")
+        self.btn_scan_sub_templates.clicked.connect(self._scan_sub_templates)
+        template_actions.addWidget(self.btn_scan_sub_templates)
+        template_layout.addLayout(template_actions)
+        sub_lay.addWidget(gb_sub_templates)
+
+        gb_sub = QGroupBox("🎤 Tùy chỉnh phụ đề")
         sl = QFormLayout(gb_sub)
         sl.setContentsMargins(10, 14, 10, 10)
         sl.setHorizontalSpacing(10)
         sl.setVerticalSpacing(8)
         sl.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        self.chk_sub = QCheckBox("Bật burn Sub Nhảy Karaoke vào video")
-        self.chk_sub.toggled.connect(self._on_controls_changed)
-        sl.addRow(self.chk_sub)
+
+        self.cmb_sub_animation = _fit_combo(QComboBox())
+        self.cmb_sub_animation.addItem("Karaoke của tool", "")
+        for animation in capcut_text_animations.list_animations():
+            self.cmb_sub_animation.addItem(animation["label"], animation["id"])
+        self.cmb_sub_animation.addItem("Theo mẫu phụ đề đã chọn", "__scene__")
+        self.cmb_sub_animation.model().item(self.cmb_sub_animation.count() - 1).setEnabled(False)
+        self.cmb_sub_animation.setToolTip("Chọn chuyển động đã nhập từ animation phụ đề CapCut.")
+        self.cmb_sub_animation.currentIndexChanged.connect(self._on_controls_changed)
+        sl.addRow("Chuyển động:", self.cmb_sub_animation)
+        self.lbl_sub_template_info = QLabel()
+        self.lbl_sub_template_info.setWordWrap(True)
+        self.lbl_sub_template_info.setStyleSheet("color:#FBBF24; font-size:11px;")
+        sl.addRow(self.lbl_sub_template_info)
 
         self.cmb_font = _fit_combo(QComboBox())
         for f_name in ("Arial Black", "Impact", "Segoe UI Black", "Tahoma", "Montserrat", "Verdana"):
             self.cmb_font.addItem(f_name, f_name)
+        for style in capcut_text_styles.list_styles():
+            family = style.get("font_family")
+            if family and self.cmb_font.findData(family) < 0:
+                self.cmb_font.addItem(family, family)
         self.cmb_font.currentIndexChanged.connect(self._on_controls_changed)
         sl.addRow("Font chữ:", self.cmb_font)
 
@@ -2069,16 +2479,18 @@ class CapCutFrameSubStudioWidget(QWidget):
 
         quick_act = QHBoxLayout()
         quick_act.setSpacing(4)
+        self._sub_quick_buttons = []
         for lbl, hx in (("Vàng", "#FFE600"), ("Xanh", "#22C55E"), ("Đỏ", "#FF3B30"), ("Cyan", "#00E5FF")):
             qb = QPushButton(lbl)
             qb.setMinimumWidth(0)
             qb.setStyleSheet(f"background:{hx}; color:#0F172A; font-weight:700; padding:3px 4px; border-radius:4px; font-size:11px;")
             qb.clicked.connect(lambda _=False, h=hx: self._set_active_color(h))
             quick_act.addWidget(qb, 1)
+            self._sub_quick_buttons.append(qb)
         sl.addRow("Màu nhanh:", quick_act)
 
         self.spn_outline = _clean_spn(QSpinBox())
-        self.spn_outline.setRange(0, 10)
+        self.spn_outline.setRange(0, 24)
         self.spn_outline.valueChanged.connect(self._on_controls_changed)
         sl.addRow("Độ dày viền:", self.spn_outline)
 
@@ -2096,7 +2508,7 @@ class CapCutFrameSubStudioWidget(QWidget):
         sub_lay.addWidget(gb_sub)
         sub_lay.addStretch()
         scroll_sub.setWidget(sub_host)
-        self.ctrl_tabs.addTab(scroll_sub, "🎤 Sub Nhảy")
+        self._sub_tab = self.ctrl_tabs.addTab(scroll_sub, "🎤 Sub Nhảy")
 
         # --- TAB 2: Chỉnh Màu HDR & HSL 8 Màu Giống CapCut ---
         scroll_hdr = QScrollArea()
@@ -2156,10 +2568,10 @@ class CapCutFrameSubStudioWidget(QWidget):
         cc_form = QFormLayout()
         cc_form.setSpacing(6)
         self.sld_capcut_filter = self._make_slider(0, 100, 100)
-        self.lbl_capcut_filter = QLabel("100")
+        self.lbl_capcut_filter = QLabel("100%")
         cc_form.addRow("Cường độ lọc (%):", self._wrap_slider(self.sld_capcut_filter, self.lbl_capcut_filter))
         ccv.addLayout(cc_form)
-        self.lbl_cc_filter_hint = QLabel("LUT gốc trích từ CapCut PC — tự bảo vệ vùng da (skin-protect) giống CapCut")
+        self.lbl_cc_filter_hint = QLabel("Kéo cường độ 0–100%. Mức đã chọn được lưu trong cấu hình kênh và áp dụng khi xuất video.")
         self.lbl_cc_filter_hint.setWordWrap(True)
         self.lbl_cc_filter_hint.setStyleSheet("color:#94A3B8; font-size:10.5px; background:transparent;")
         ccv.addWidget(self.lbl_cc_filter_hint)
@@ -2393,7 +2805,9 @@ class CapCutFrameSubStudioWidget(QWidget):
         """Nạp danh sách bộ lọc CapCut PC trích được từ cache CapCut vào combobox."""
         try:
             from core import capcut_lut_filters
-            filters = capcut_lut_filters.list_capcut_filters(refresh=refresh)
+            if refresh:
+                capcut_lut_filters.bundle_all_filters(refresh=True)
+            filters = capcut_lut_filters.list_capcut_filters()
         except Exception:
             filters = []
         cur = str(self.cfg.get("capcut_filter") or "").strip()
@@ -2409,17 +2823,86 @@ class CapCutFrameSubStudioWidget(QWidget):
                 self.cmb_capcut_filter.addItem(f"⚠️ {cur} (không có trong cache CapCut)", cur)
                 idx = self.cmb_capcut_filter.count() - 1
             self.cmb_capcut_filter.setCurrentIndex(max(0, idx))
+            self.lbl_cc_filter_hint.setText(
+                f"Đã nạp {len(filters)} LUT. Kéo cường độ 0–100%, lưu theo cấu hình kênh và áp dụng khi xuất video."
+            )
         finally:
             self._syncing = prev_sync
+
+    def _scan_sub_templates(self) -> None:
+        if getattr(self, "_caption_import_worker", None) is not None:
+            return
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        worker = _CaptionImportWorker(app)
+        self._caption_import_worker = worker
+        workers = getattr(app, "_caption_import_workers", [])
+        app._caption_import_workers = workers
+        workers.append(worker)
+        worker.resultReady.connect(self._on_sub_templates_imported)
+        worker.finished.connect(lambda: workers.remove(worker))
+        worker.finished.connect(worker.deleteLater)
+        app.aboutToQuit.connect(worker.wait)
+        self.btn_scan_sub_templates.setEnabled(False)
+        self.btn_scan_sub_templates.setText("Đang quét tài nguyên CapCut…")
+        worker.start()
+
+    def _on_sub_templates_imported(self, result: dict[str, Any]) -> None:
+        self._caption_import_worker = None
+        self.btn_scan_sub_templates.setEnabled(True)
+        self.btn_scan_sub_templates.setText("↻ Quét mẫu")
+        if result.get("error"):
+            QMessageBox.warning(self, "Quét phụ đề CapCut", result["error"])
+            return
+        previous_sync = self._syncing
+        self._syncing = True
+        try:
+            key = self.cfg.get("sub_capcut_style", "")
+            self.cmb_sub_style.clear()
+            self.cmb_sub_style.addItem("Tùy chỉnh · Karaoke của tool", "")
+            for record in capcut_text_styles.list_styles():
+                self.cmb_sub_style.addItem(record["label"], record["id"])
+                family = record.get("font_family")
+                if family and self.cmb_font.findData(family) < 0:
+                    self.cmb_font.addItem(family, family)
+            self.cmb_sub_style.setCurrentIndex(max(0, self.cmb_sub_style.findData(key)))
+            _register_capcut_fonts()
+        finally:
+            self._syncing = previous_sync
+        # Force a fresh scene when the selected preset's source was updated.
+        self.canvas._caption_scene_signature = None
+        self.canvas.update()
+        rows = result.get("results", [])
+        counts = {status: sum(row["status"] == status for row in rows) for status in
+                  ("imported", "updated", "skipped", "pending_validation", "needs_attention")}
+        summary = (f"Tìm thấy {len(rows)} mẫu đã tải. Thêm {counts['imported']}, cập nhật {counts['updated']}, "
+                   f"đã có {counts['skipped']}, chờ kiểm tra video {counts['pending_validation']}.")
+        failures = [f"{row['id']} — {row['reason']}" for row in rows if row["status"] == "needs_attention"]
+        if failures:
+            summary += "\n\nCần xử lý thêm\n" + "\n".join(failures)
+        QMessageBox.information(self, "Quét phụ đề CapCut", summary)
+
+    def set_account_label(self, name: str) -> None:
+        self._account_label = name
+        parts = "Khung · HDR · Sub" if self.ctrl_tabs.isTabVisible(self._sub_tab) else "Khung · HDR"
+        self.lbl_header.setText(f"🎬 {parts} — {name or 'Mẫu chung'}")
+
+    def set_subtitles_available(self, available: bool) -> None:
+        self.ctrl_tabs.setTabEnabled(self._sub_tab, available)
+        self.ctrl_tabs.setTabVisible(self._sub_tab, available)
+        if not available:
+            self.chk_sub.setChecked(False)
+        self.set_account_label(self._account_label)
 
     def load_config(self, cfg: dict[str, Any], account_label: str = "") -> None:
         self.cfg = copy.deepcopy(DEFAULT_FRAME_SUB_CONFIG)
         if isinstance(cfg, dict):
             self.cfg.update(copy.deepcopy(cfg))
         _ensure_hsl_dict(self.cfg)
+        if not self.ctrl_tabs.isTabVisible(self._sub_tab):
+            self.cfg["sub_enabled"] = False
         if account_label:
-            self._account_label = account_label
-            self.lbl_header.setText(f"🎬 Khung · HDR · Sub — {account_label}")
+            self.set_account_label(account_label)
         self._sync_ui_from_cfg()
 
     def get_config(self) -> dict[str, Any]:
@@ -2439,9 +2922,14 @@ class CapCutFrameSubStudioWidget(QWidget):
             if bg_i >= 0:
                 self.cmb_bg.setCurrentIndex(bg_i)
             self.sld_blur.setValue(int(self.cfg.get("bg_blur_strength", 24)))
-            cur_st = str(self.cfg.get("bg_style") or "neon_purple")
-            for sk, sb in self._bg_style_btns.items():
-                sb.setChecked(sk == cur_st)
+            cur_st, zoom, dim = style_settings(self.cfg)
+            self.sld_bg_zoom.setValue(zoom)
+            self.sld_bg_dim.setValue(dim)
+            self._select_bg_tile(cur_st)
+            frame_key = str(self.cfg.get("frame_overlay") or "")
+            if self.cmb_frame_overlay.findData(frame_key) < 0:
+                self.cmb_frame_overlay.addItem(f"Thiếu khung · {canvas_library.asset_label(frame_key)}", frame_key)
+            self.cmb_frame_overlay.setCurrentIndex(self.cmb_frame_overlay.findData(frame_key))
             z = _round_cfg_int(self.cfg.get("video_zoom_pct", 100), 100)
             self.sld_sx.setValue(_round_cfg_int(self.cfg.get("video_scale_x_pct", z), 100))
             self.sld_sy.setValue(_round_cfg_int(self.cfg.get("video_scale_y_pct", z), 100))
@@ -2467,10 +2955,24 @@ class CapCutFrameSubStudioWidget(QWidget):
             self.spn_part_size.setValue(int(self.cfg.get("part_badge_font_size", 52)))
             self.sld_part_y.setValue(_round_cfg_int(self.cfg.get("part_badge_y_pct", 85), 85))
             self.chk_sub.setChecked(bool(self.cfg.get("sub_enabled", True)))
+            sub_style = str(self.cfg.get("sub_capcut_style") or "")
+            if sub_style and self.cmb_sub_style.findData(sub_style) < 0:
+                self.cmb_sub_style.addItem(f"Mẫu đã lưu · {sub_style}", sub_style)
+            self.cmb_sub_style.setCurrentIndex(max(0, self.cmb_sub_style.findData(sub_style)))
+            sub_animation = str(self.cfg.get("sub_capcut_animation") or "")
+            scene = capcut_text_styles.scene_style(self.cfg)
+            if scene:
+                sub_animation = "__scene__"
+            if sub_animation and self.cmb_sub_animation.findData(sub_animation) < 0:
+                self.cmb_sub_animation.addItem(f"Animation đã lưu · {sub_animation}", sub_animation)
+            self.cmb_sub_animation.setCurrentIndex(max(0, self.cmb_sub_animation.findData(sub_animation)))
             fi = self.cmb_font.findData(self.cfg.get("sub_font", "Arial Black"))
             if fi >= 0:
                 self.cmb_font.setCurrentIndex(fi)
             self.spn_sub_size.setValue(int(self.cfg.get("sub_font_size", 58)))
+            adaptive = bool(scene and scene["caption_scene"]["motion"].get("adaptive_pages"))
+            self.spn_wpl.setRange(0 if adaptive else 1, 24 if scene else 4)
+            self.spn_wpl.setSpecialValueText("Theo mẫu" if adaptive else "")
             self.spn_wpl.setValue(int(self.cfg.get("sub_words_per_line", 2)))
             self.spn_outline.setValue(int(self.cfg.get("sub_outline_width", 4)))
             self.sld_sub_y.setValue(_round_cfg_int(self.cfg.get("sub_y_pct", 76), 76))
@@ -2529,6 +3031,11 @@ class CapCutFrameSubStudioWidget(QWidget):
         self.lbl_crop_info.setText(f"Trái {_f(cl)}% • Phải {_f(cr)}% • Trên {_f(ct)}% • Dưới {_f(cb)}%")
 
     def _refresh_color_buttons(self) -> None:
+        title_background, title_foreground = title_header_colors(self.cfg)
+        header_colors = {
+            "part_header_bg_color": title_background,
+            "part_header_text_color": title_foreground,
+        }
         for key, btn in (
             ("bg_color", self.btn_bg_color),
             ("part_header_bg_color", self.btn_head_bg),
@@ -2539,8 +3046,16 @@ class CapCutFrameSubStudioWidget(QWidget):
             ("sub_active_color", self.btn_sub_act_col),
             ("sub_outline_color", self.btn_sub_out_col),
         ):
-            hx = str(self.cfg.get(key) or "#FFFFFF")
+            hx = header_colors.get(key) or str(self.cfg.get(key) or "#FFFFFF")
             btn.setStyleSheet(f"border: 2px solid {hx}; padding: 4px 8px; border-radius: 5px;")
+        background_enabled = str(self.cfg.get("part_header_style") or "white_pill").strip().lower() != "shadow_text"
+        background_tooltip = (
+            "Chọn màu nền tiêu đề." if background_enabled
+            else "Chọn kiểu hộp có nền để đổi màu nền tiêu đề."
+        )
+        for button in self._head_bg_buttons:
+            button.setEnabled(background_enabled)
+            button.setToolTip(background_tooltip)
 
     def _toggle_title_bold(self, enabled: bool) -> None:
         if not self._syncing:
@@ -2618,17 +3133,26 @@ class CapCutFrameSubStudioWidget(QWidget):
         self.canvas.set_config(self.cfg)
 
     def _set_part_color(self, key: str, hex_col: str) -> None:
+        if key in ("part_header_bg_color", "part_header_text_color"):
+            background, foreground = title_header_colors(self.cfg)
+            self.cfg["part_header_bg_color"] = background
+            self.cfg["part_header_text_color"] = foreground
+            self.cfg["part_header_custom_colors"] = True
         self.cfg[key] = hex_col.upper()
         self._refresh_color_buttons()
         self.canvas.set_config(self.cfg)
+        self.configChanged.emit(self.get_config())
 
     def _pick_color(self, key: str) -> None:
-        cur = QColor(str(self.cfg.get(key) or "#FFFFFF"))
+        background, foreground = title_header_colors(self.cfg)
+        header_colors = {
+            "part_header_bg_color": background,
+            "part_header_text_color": foreground,
+        }
+        cur = QColor(header_colors.get(key) or str(self.cfg.get(key) or "#FFFFFF"))
         chosen = QColorDialog.getColor(cur, self, "Chọn màu")
         if chosen.isValid():
-            self.cfg[key] = chosen.name().upper()
-            self._refresh_color_buttons()
-            self.canvas.set_config(self.cfg)
+            self._set_part_color(key, chosen.name())
 
     def _set_bg_color_quick(self, hx: str) -> None:
         self.cfg["bg_color"] = hx.upper()
@@ -2638,14 +3162,81 @@ class CapCutFrameSubStudioWidget(QWidget):
         self._refresh_color_buttons()
         self.canvas.set_config(self.cfg)
 
+    def _select_bg_tile(self, key: str) -> None:
+        tile = self.bg_gallery.tiles.get(key)
+        if tile is None:
+            self._add_library_items([key])
+            tile = self.bg_gallery.tiles[key]
+        if self.cmb_bg_category.currentData() not in ("", tile.category):
+            self.cmb_bg_category.setCurrentIndex(0)
+        tile.setChecked(True)
+        label = tile.accessibleName()
+        if canvas_library.is_background(key) and not (canvas_library.LIBRARY_DIR / key).is_file():
+            label = f"Thiếu ảnh · {label}"
+        self.lbl_bg_style.setText(label)
+        self.lbl_bg_style.setToolTip(label)
+
+    def _add_library_items(self, keys: list[str]) -> None:
+        group = canvas_library.BACKGROUND_GROUP
+        for key in keys:
+            label = canvas_library.asset_label(key)
+            if canvas_library.is_background(key):
+                if self.cmb_bg_category.findData(group) < 0:
+                    self.cmb_bg_category.insertItem(1, group, group)
+                if key not in self.bg_gallery.tiles:
+                    self.bg_gallery.add_style({"key": key, "label": label, "category": group})
+                elif not self.bg_gallery.tiles[key].isEnabled():
+                    tile = self.bg_gallery.tiles[key]
+                    tile.setEnabled(True)
+                    tile.thumbnail = None
+                    tile.setToolTip(label)
+            else:
+                index = self.cmb_frame_overlay.findData(key)
+                if index < 0:
+                    self.cmb_frame_overlay.addItem(label, key)
+                else:
+                    self.cmb_frame_overlay.setItemText(index, label)
+        self.cmb_bg.setItemText(self.cmb_bg.findData("style"), f"Hoa văn ({len(self.bg_gallery.tiles)} mẫu)")
+        self.bg_gallery.filter_category(self.cmb_bg_category.currentData())
+
+    def _import_art(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Thêm ảnh nền hoặc khung trong suốt", "", "Ảnh (*.jpg *.jpeg *.png *.webp)"
+        )
+        if not paths:
+            return
+        imported, errors = [], []
+        for path in paths:
+            try:
+                imported.append(canvas_library.import_image(path))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{Path(path).name} — {exc}")
+        if imported:
+            self.canvas._frame_key = None
+            self.canvas._gpu_static_bg_key = ""
+            self._add_library_items(imported)
+            background = next((k for k in imported if canvas_library.is_background(k)), None)
+            overlay = next((k for k in imported if not canvas_library.is_background(k)), None)
+            if background:
+                self.cmb_bg_category.setCurrentIndex(self.cmb_bg_category.findData(canvas_library.BACKGROUND_GROUP))
+                self._set_bg_style(background)
+            if overlay:
+                self.cmb_frame_overlay.setCurrentIndex(self.cmb_frame_overlay.findData(overlay))
+        if errors:
+            QMessageBox.warning(self, "Ảnh chưa thêm được", "\n".join(errors))
+
     def _set_bg_style(self, style_key: str) -> None:
         self.cfg["bg_style"] = style_key
-        for sk, sb in self._bg_style_btns.items():
-            sb.setChecked(sk == style_key)
-        si = self.cmb_bg.findData("style")
-        if si >= 0 and self.cmb_bg.currentIndex() != si:
-            self.cmb_bg.setCurrentIndex(si)
-        self.canvas.set_config(self.cfg)
+        self._select_bg_tile(style_key)
+        if self.cmb_bg.currentData() != "style":
+            self.cmb_bg.setCurrentIndex(self.cmb_bg.findData("style"))
+        else:
+            self.canvas.set_config(self.cfg)
+            self.configChanged.emit(self.get_config())
+
+    def _reset_bg_adjustments(self) -> None:
+        self.sld_bg_zoom.setValue(100)
+        self.sld_bg_dim.setValue(0)
 
     def _pick_bg_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2745,14 +3336,21 @@ class CapCutFrameSubStudioWidget(QWidget):
             return
         elif sender is self.cmb_bg:
             self.cfg["bg_mode"] = str(self.cmb_bg.currentData() or "blur")
+        elif sender is self.cmb_frame_overlay:
+            self.cfg["frame_overlay"] = self.cmb_frame_overlay.currentData() or ""
         elif sender is self.sld_blur:
             self.cfg["bg_blur_strength"] = int(self.sld_blur.value())
+        elif sender is self.sld_bg_zoom:
+            self.cfg["bg_style_zoom_pct"] = self.sld_bg_zoom.value()
+        elif sender is self.sld_bg_dim:
+            self.cfg["bg_style_dim_pct"] = self.sld_bg_dim.value()
         elif sender is self.sld_rad:
             self.cfg["video_corner_radius"] = int(self.sld_rad.value())
         elif sender is self.chk_part_head:
             self.cfg["show_part_header"] = bool(self.chk_part_head.isChecked())
         elif sender is self.cmb_head_style:
             self.cfg["part_header_style"] = str(self.cmb_head_style.currentData() or "white_pill")
+            self._refresh_color_buttons()
         elif sender is self.spn_head_size:
             self.cfg["part_header_font_size"] = int(self.spn_head_size.value())
         elif sender is self.sld_head_y:
@@ -2767,6 +3365,20 @@ class CapCutFrameSubStudioWidget(QWidget):
             self.cfg["part_badge_y_pct"] = sender.value()
         elif sender is self.chk_sub:
             self.cfg["sub_enabled"] = bool(self.chk_sub.isChecked())
+        elif sender is self.cmb_sub_style:
+            key = str(self.cmb_sub_style.currentData() or "")
+            if key and capcut_text_styles.get_style(key) is not None:
+                capcut_text_styles.apply_style(self.cfg, key)
+                self._sync_ui_from_cfg()
+                return
+            self.cfg["sub_capcut_style"] = key
+        elif sender is self.cmb_sub_animation:
+            key = str(self.cmb_sub_animation.currentData() or "")
+            if key and capcut_text_animations.get_animation(key) is not None:
+                capcut_text_animations.apply_animation(self.cfg, key)
+                self._sync_ui_from_cfg()
+                return
+            self.cfg["sub_capcut_animation"] = key
         elif sender is self.cmb_font:
             self.cfg["sub_font"] = str(self.cmb_font.currentData() or "Arial Black")
         elif sender is self.spn_sub_size:
@@ -2821,9 +3433,12 @@ class CapCutFrameSubStudioWidget(QWidget):
     def _refresh_control_labels(self) -> None:
         self.lbl_blur.setText(str(self.cfg["bg_blur_strength"]))
         bm = self.cfg["bg_mode"]
-        self.bg_blur_box.setVisible(bm == "blur")
-        self.bg_color_swatches.setVisible(bm == "color")
-        self.bg_style_box.setVisible(bm == "style")
+        self._frame_form.setRowVisible(self.cmb_frame_overlay, self.cmb_frame_overlay.count() > 1)
+        self._frame_form.setRowVisible(self.bg_blur_box, bm == "blur")
+        self._frame_form.setRowVisible(self.bg_color_swatches, bm == "color")
+        self._frame_form.setRowVisible(self.bg_style_box, bm == "style")
+        self.lbl_bg_zoom.setText(f"{self.sld_bg_zoom.value()}%")
+        self.lbl_bg_dim.setText(f"{self.sld_bg_dim.value()}%")
         self.btn_bg_color.setVisible(bm == "color")
         self.btn_bg_img.setVisible(bm == "image")
         _combined_layout = self.cfg["part_layout_mode"] == "combined"
@@ -2834,7 +3449,7 @@ class CapCutFrameSubStudioWidget(QWidget):
         _below_hidden = _combined_layout or not _show_part
         if self.part_below_box.isHidden() != _below_hidden:
             self.part_below_box.setHidden(_below_hidden)
-        self.lbl_capcut_filter.setText(str(self.cfg["capcut_filter_intensity"]))
+        self.lbl_capcut_filter.setText(f"{self.cfg['capcut_filter_intensity']}%")
 
         hsl = _ensure_hsl_dict(self.cfg)
         hh, hs, hl = int(self.sld_hsl_h.value()), int(self.sld_hsl_s.value()), int(self.sld_hsl_l.value())
@@ -2855,6 +3470,25 @@ class CapCutFrameSubStudioWidget(QWidget):
         self.lbl_part_y.setText(_fmt_pct_val(self.cfg['part_badge_y_pct']))
         self.lbl_sub_y.setText(_fmt_pct_val(self.cfg['sub_y_pct']))
         self.lbl_pop.setText(f"{self.cfg['sub_pop_scale_pct']}%")
+        self.cmb_sub_style.setToolTip(self.cmb_sub_style.currentText())
+        animation = capcut_text_animations.get_animation(str(self.cfg.get("sub_capcut_animation") or ""))
+        scene = capcut_text_styles.scene_style(self.cfg)
+        motion = scene["caption_scene"]["motion"] if scene else {}
+        self.spn_wpl.setEnabled(not (motion.get("adaptive_pages") or motion.get("words_per_page") or (animation and animation.get("words_per_page"))))
+        self.spn_wpl.setToolTip(
+            f"{motion['words_per_page']} từ mỗi trang, tối đa {motion.get('max_lines', 1)} dòng theo mẫu."
+            if motion.get("words_per_page") else "Số từ mỗi nhịp phụ đề.")
+        self.cmb_sub_animation.setEnabled(scene is None)
+        self.sld_pop.setEnabled(scene is None or motion.get("mode") in ("word_elastic", "word_pop"))
+        active_color = scene is None or bool(motion.get("active_color"))
+        self.btn_sub_act_col.setEnabled(active_color)
+        for button in self._sub_quick_buttons:
+            button.setEnabled(active_color)
+        has_outline = scene is None or bool(scene["style"].get("strokes"))
+        self.spn_outline.setEnabled(has_outline)
+        self.btn_sub_out_col.setEnabled(has_outline)
+        self.lbl_sub_template_info.setText(" \n".join(scene.get("limitations", [])) if scene else "")
+        self.lbl_sub_template_info.setVisible(bool(scene and scene.get("limitations")))
 
         self.lbl_hsl_h.setText(f"{hh:+d}" if hh else "0")
         self.lbl_hsl_s.setText(f"{hs:+d}" if hs else "0")
@@ -2881,9 +3515,11 @@ class CapCutFrameSubStudioWidget(QWidget):
 class CapCutFrameSubDialog(QDialog):
     """AutoTT-style standalone Studio Dialog: spacious 9:16 live stage + 4 clean tabs + Cancel/Apply footer."""
 
-    def __init__(self, initial_cfg: dict[str, Any], account_name: str, parent: QWidget | None = None):
+    def __init__(self, initial_cfg: dict[str, Any], account_name: str, parent: QWidget | None = None,
+                 *, subtitles_available: bool = True):
         super().__init__(parent)
-        self.setWindowTitle(f"👁️ Studio Khung Hình · Tiêu Đề & Part · Sub Nhảy · Màu HDR — {account_name}")
+        sub_label = " · Sub Nhảy" if subtitles_available else ""
+        self.setWindowTitle(f"👁️ Studio Khung Hình · Tiêu Đề & Part{sub_label} · Màu HDR — {account_name}")
         self.resize(1020, 660)
         self.setMinimumSize(860, 560)
         self.saved_cfg: dict[str, Any] | None = None
@@ -2898,12 +3534,13 @@ class CapCutFrameSubDialog(QDialog):
             parent=self,
             show_save_button=False,
         )
+        self.studio.set_subtitles_available(subtitles_available)
         lay.addWidget(self.studio, 1)
 
         bot = QHBoxLayout()
         bot.setContentsMargins(4, 2, 4, 0)
         bot.setSpacing(8)
-        tip = QLabel("👆 Kéo 4 góc/cạnh co giãn Video · Kéo trực tiếp Tiêu đề (hoặc Part khi Tách rời) & Sub Nhảy trên khung mẫu")
+        tip = QLabel("👆 Kéo góc hoặc cạnh để co giãn video. Kéo trực tiếp các thành phần trên khung mẫu để đổi vị trí.")
         tip.setWordWrap(True)
         tip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         tip.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600; background: transparent;")

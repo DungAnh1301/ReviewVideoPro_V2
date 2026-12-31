@@ -18,33 +18,85 @@ from pathlib import Path
 from typing import Any, Callable
 
 import core  # ensures sys.path
+from core import cancel_manager
 from core.antigravity_processor import AntigravityProcessor
 from core.config_manager import load_config
+from review_engine.review_features import analysis_enabled
+from review_engine.api_transport import ANALYSIS_READ_TIMEOUT, ApiCallError
 
 try:
     from .ai_preflight import (
         RouteSession,
+        confirm_pool_capability,
+        legacy_probe_kind,
         plan_routes,
         is_routed_provider,
         pool_entry,
         keys_from_cfg,
         probe_provider,
+        probe_selection,
         resolve_primary_provider,
         route_config_signature,
     )
 except ImportError:  # pragma: no cover - khi import kiểu top-level
     from ai_preflight import (
         RouteSession,
+        confirm_pool_capability,
+        legacy_probe_kind,
         plan_routes,
         is_routed_provider,
         pool_entry,
         keys_from_cfg,
         probe_provider,
+        probe_selection,
         resolve_primary_provider,
         route_config_signature,
     )
 
 logger = logging.getLogger("LLMClient")
+
+
+class _RouteError(RuntimeError):
+    """Router has handled recovery. Do not replay the same call as a JSON correction."""
+
+
+class VisionBatchError(_RouteError):
+    """The caller can reduce this image request while keeping the selected route."""
+
+
+def _failure_kind(exc: Exception) -> str:
+    if isinstance(exc, ApiCallError):
+        return exc.kind
+    # Older direct clients and AGY don't expose structured errors. Only known service
+    # failures are evidence against a provider. Local errors must never advance a route.
+    if isinstance(exc, (TimeoutError, ConnectionError, subprocess.TimeoutExpired)):
+        return "transient"
+    if not isinstance(exc, RuntimeError):
+        return "request"
+    msg = str(exc).lower()
+    if re.search(r"\bhttp\s+(400|413|422)\b", msg) or "content-blocked" in msg:
+        return "request"
+    if msg.strip() == "quota" or re.search(r"\bhttp\s+(401|402)\b", msg) or any(s in msg for s in (
+        "invalid_api_key", "invalid api key", "insufficient balance", "quota reached", "quota exceeded",
+        "insufficient_quota", "user_inactive", "unauthenticated", "key expired", "account disabled",
+        "not logged in", "chưa có key", "chưa có api key", "không có key",
+    )):
+        return "account"
+    if any(s in msg for s in ("http 404", "404 model", "model_not_found", "cli chưa sẵn sàng")):
+        return "unavailable"
+    if re.search(r"\bhttp\s+(408|429|5\d\d)\b", msg) or any(s in msg for s in (
+        "timeout", "timed out", "connection reset", "connection refused", "server_error", "rate_limit",
+        "failed to resolve", "upstream_error", "overloaded", "không trả kết quả", "response rỗng",
+        "không kết nối được api", "hết thời gian chờ api", "trả về rỗng", "phản hồi rỗng",
+    )):
+        return "transient"
+    return "request"
+
+
+def _retry_pause() -> None:
+    for _ in range(10):
+        cancel_manager.check_cancelled()
+        time.sleep(0.1)
 
 
 def _sanitize_waf_text(s: str) -> str:
@@ -154,6 +206,7 @@ class LLMClient:
         sheets_dir: str = "",
         prefer_tier: str = "low",
         retries: int = 2,
+        *, adaptive_vision: bool = False,
     ) -> Any:
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
@@ -165,33 +218,30 @@ class LLMClient:
                     video_proxy_path=video_proxy_path,
                     sheets_dir=sheets_dir,
                     prefer_tier=prefer_tier,
-                    _require_json=(attempt == retries),
+                    adaptive_vision=adaptive_vision,
                 )
-                return extract_json_object(raw)
+            except _RouteError:
+                raise
             except Exception as exc:
                 if self._is_cancelled_error(exc):
                     raise
                 last_err = exc
-                logger.warning("LLM JSON parse/call thất bại (lần %d/%d): %s", attempt, retries, exc)
-                if self._route_session is not None and not self._route_session.ok:
-                    break
+                logger.warning("Lỗi gọi AI (lần %d/%d). %s", attempt, retries, exc)
+                continue
+            try:
+                return extract_json_object(raw)
+            except ValueError:
+                # A model answering in the wrong format is still online.
+                last_err = ValueError("AI trả về JSON không hợp lệ.")
+                logger.warning("JSON chưa hợp lệ (lần %d/%d). Giữ nguyên AI đã chọn.", attempt, retries)
                 if attempt < retries:
-                    user_prompt = (
-                        f"{user_prompt}\n\n"
-                        "LƯU Ý QUAN TRỌNG: Lần trước phản hồi không phải JSON hợp lệ. "
-                        "Chỉ trả về DUY NHẤT một JSON object hợp lệ, không thêm lời giải thích."
-                    )
-        raise RuntimeError(f"Không gọi được AI hoặc JSON lỗi: {last_err}")
+                    user_prompt += ("\n\nThe previous response was invalid JSON. "
+                                    "Return only valid JSON matching the requested schema, without explanation.")
+        raise RuntimeError(f"Không gọi được AI hoặc JSON lỗi: {last_err}") from last_err
 
     def _is_cancelled_error(self, exc: BaseException) -> bool:
-        try:
-            from core import cancel_manager
-
-            if cancel_manager.is_cancelled():
-                return True
-        except Exception:
-            pass
-        return isinstance(exc, InterruptedError) or "cancel" in str(exc).lower()
+        return (cancel_manager.is_cancelled() or isinstance(exc, InterruptedError)
+                or (not isinstance(exc, ApiCallError) and "cancel" in str(exc).lower()))
 
     def _call_agy_direct(
         self,
@@ -244,6 +294,72 @@ class LLMClient:
             logger.info("%s", ln)
         self.set_route_session(new_session)
 
+    def _call_with_recovery(self, session: RouteSession, provider: str, cap: str,
+                            live_cfg: dict[str, Any], *, adaptive_vision: bool = False, **request: Any) -> str:
+        """Retry the exact request. A small check distinguishes an outage from a failing job."""
+        label = session.label(provider)
+        pool = provider.startswith("pool:")
+        for attempt in range(1, 4):
+            cancel_manager.check_cancelled()
+            started = time.monotonic()
+            try:
+                answer = self._call_provider_for_route(provider=provider, session=session, live_cfg=live_cfg,
+                                                       **request)
+                if not answer or not answer.strip():
+                    raise ApiCallError("AI trả về nội dung rỗng.", kind="response")
+                if attempt > 1:
+                    logger.info("✅ [AI ROUTE] %s · %s đã trả lời ở lần %d. Giữ nguyên AI.",
+                                label, cap.upper(), attempt)
+                return answer
+            except Exception as exc:
+                if self._is_cancelled_error(exc):
+                    raise
+                kind = _failure_kind(exc)
+                can_reduce = (adaptive_vision and cap == "vision" and isinstance(exc, ApiCallError)
+                              and exc.reduce_images)
+                if can_reduce and kind == "request":  # HTTP 413 cannot succeed with the same body.
+                    raise VisionBatchError(f"{label} · VISION · {exc}") from exc
+                if kind not in ("transient", "response"):
+                    raise
+                logger.warning("⚠️ [AI ROUTE] %s · %s lần %d sau %.1fs. %s",
+                               label, cap.upper(), attempt, time.monotonic() - started, str(exc)[:190])
+                # Strict never switches or checks another provider.
+                if session.strict and not pool:
+                    raise
+                if attempt == 1:
+                    logger.info("🔁 [AI ROUTE] Thử lại cùng yêu cầu trên %s · %s.", label, cap.upper())
+                    _retry_pause()
+                    continue
+                if session.strict:
+                    if can_reduce:
+                        raise VisionBatchError(f"{label} · VISION · {exc}") from exc
+                    raise ApiCallError(str(exc)[:190], kind="capability") from exc
+                if attempt == 3:
+                    raise _RouteError(f"{label} · {cap.upper()} vẫn trả lời kiểm tra nhưng yêu cầu này "
+                                      f"lỗi sau 3 lần. Giữ nguyên AI. {exc}") from exc
+                logger.info("🧪 [AI ROUTE] Kiểm tra lại riêng %s trên %s trước khi đổi AI.", cap.upper(), label)
+                cancel_manager.check_cancelled()
+                if pool:
+                    check = confirm_pool_capability(provider, live_cfg, cap)
+                else:
+                    check = probe_provider(provider, live_cfg, force=True, include_quota=False)
+                cancel_manager.check_cancelled()
+                if not check.ok:
+                    code = check.error_code if pool else legacy_probe_kind(check)
+                    if code in ("transient", "response", "capability"):
+                        failure = "capability"
+                    elif code in ("account", "unavailable"):
+                        failure = code
+                    else:
+                        raise _RouteError(f"{label} · Chưa xác định được lỗi {cap.upper()}. "
+                                          f"Giữ nguyên AI. {check.detail}") from exc
+                    raise ApiCallError(f"Hai lần gọi và kiểm tra {cap.upper()} đều lỗi. {check.detail}",
+                                       kind=failure) from exc
+                if can_reduce:
+                    raise VisionBatchError(f"{label} · VISION vẫn trả lời kiểm tra. {exc}") from exc
+                logger.info("🟢 [AI ROUTE] %s · %s vẫn phản hồi. Thử lại yêu cầu gốc lần cuối.", label, cap.upper())
+        raise AssertionError("Hết lượt gọi mà chưa có kết quả")
+
     def _ask_text_via_route(
         self,
         session: RouteSession,
@@ -254,71 +370,52 @@ class LLMClient:
         video_proxy_path: str = "",
         sheets_dir: str = "",
         prefer_tier: str = "low",
-        require_json: bool = False,
+        *, adaptive_vision: bool = False,
     ) -> str:
         cap = "vision" if ((sheets_dir and os.path.isdir(sheets_dir)) or bool(video_proxy_path)) else "text"
         tried: list[str] = []
         last_exc: Exception | None = None
-        max_tries = len(session.order) + 1
-        for _ in range(max_tries):
+        for _ in range(len(session.order) + 1):
             provider = session.provider_for(cap)
             if not provider:
-                raise RuntimeError(self._no_route_message(session, cap, tried, last_exc))
+                raise _RouteError(self._no_route_message(session, cap, tried, last_exc))
             if provider in tried:
                 break
             tried.append(provider)
             try:
-                answer = self._call_provider_for_route(
-                    provider=provider,
-                    session=session,
-                    live_cfg=live_cfg,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    job_dir=job_dir,
-                    video_proxy_path=video_proxy_path,
-                    sheets_dir=sheets_dir,
-                    prefer_tier=prefer_tier,
+                return self._call_with_recovery(
+                    session, provider, cap, live_cfg, system_prompt=system_prompt, user_prompt=user_prompt,
+                    job_dir=job_dir, video_proxy_path=video_proxy_path, sheets_dir=sheets_dir, prefer_tier=prefer_tier,
+                    adaptive_vision=adaptive_vision,
                 )
-                if not answer or not answer.strip():
-                    raise RuntimeError("AI trả về nội dung rỗng.")
-                if require_json:
-                    # Give the selected model its usual correction attempt first.
-                    # Only then treat malformed output as a failed AI request.
-                    try:
-                        extract_json_object(answer)
-                    except ValueError:
-                        raise RuntimeError("AI không trả về JSON hợp lệ.") from None
-                return answer
+            except _RouteError:
+                raise
             except Exception as exc:
                 if self._is_cancelled_error(exc):
                     raise
+                kind = _failure_kind(exc)
+                if kind not in ("account", "unavailable", "capability") and not (
+                        session.strict and kind in ("transient", "response")):
+                    raise _RouteError(f"{session.label(provider)} · {cap.upper()} chưa xử lý được yêu cầu. "
+                                      f"Giữ nguyên AI. {str(exc)[:250]}") from exc
                 last_exc = exc
-                logger.warning(
-                    "⚠️ [AI ROUTE] %s lỗi ở bước %s (%s)",
-                    session.label(provider), cap.upper(), str(exc)[:200],
-                )
-                changes = session.mark_failed(provider, reason=str(exc)[:200])
+                logger.warning("⚠️ [AI ROUTE] %s không khả dụng cho %s. %s",
+                               session.label(provider), cap.upper(), str(exc)[:200])
+                changes = session.mark_failed(provider, reason=str(exc)[:200],
+                                              capability=cap if kind == "capability" else None)
                 with self._route_lock:
                     if session is self._route_session:
                         self._sync_backend_from_route(session)
-                if session.strict:
-                    raise RuntimeError(
-                        f"Chế độ Strict: AI đã chọn ({session.label(session.primary)}) lỗi ở bước {cap.upper()}: {str(exc)[:300]}"
-                    ) from exc
                 for c, old, nxt in changes:
                     if nxt:
-                        logger.warning(
-                            "🛟 [AI ROUTE] Tự chuyển %s: %s → %s (khóa cho phần còn lại của job)",
-                            c.upper(), session.label(old), session.label(nxt),
-                        )
+                        logger.warning("🛟 [AI ROUTE] Đổi %s cho video này từ %s sang %s.",
+                                       c.upper(), session.label(old), session.label(nxt))
                     else:
-                        logger.warning(
-                            "⛔ [AI ROUTE] %s: không còn AI dự phòng khả dụng sau %s",
-                            c.upper(), session.label(old),
-                        )
+                        logger.warning("⛔ [AI ROUTE] %s không còn AI dự phòng sau %s.",
+                                       c.upper(), session.label(old))
                 if not session.provider_for(cap):
-                    raise RuntimeError(self._route_failed_message(session, cap, tried, exc)) from exc
-        raise RuntimeError(self._route_failed_message(session, cap, tried, last_exc))
+                    raise _RouteError(self._route_failed_message(session, cap, tried, exc)) from exc
+        raise _RouteError(self._route_failed_message(session, cap, tried, last_exc))
 
     def _no_route_message(self, session: RouteSession, cap: str, tried: list[str], last_exc: Exception | None) -> str:
         if session.strict:
@@ -336,7 +433,7 @@ class LLMClient:
     def _route_failed_message(self, session: RouteSession, cap: str, tried: list[str], exc: Exception | None) -> str:
         tried_lbl = ", ".join(session.label(p) for p in tried) or "—"
         if session.strict:
-            return f"Chế độ Strict: AI đã chọn ({session.label(session.primary)}) lỗi ở bước {cap.upper()}: {str(exc)[:300] if exc else 'không rõ lỗi'}"
+            return f"Chế độ Strict: AI đã chọn ({tried_lbl}) lỗi ở bước {cap.upper()}: {str(exc)[:300] if exc else 'không rõ lỗi'}"
         return f"Tất cả AI khả dụng cho {cap.upper()} đều lỗi (đã thử: {tried_lbl}): {str(exc)[:300] if exc else 'không rõ lỗi'}"
 
     def _call_provider_for_route(
@@ -352,12 +449,11 @@ class LLMClient:
         prefer_tier: str = "low",
     ) -> str:
         if provider == "agy":
-            # Route session đã chọn AGY: Strict chỉ thử đúng 1 lần; Auto cho tối đa 2 profile
-            # (model ưu tiên + 1 fallback nội bộ) rồi để router chuyển provider, không lặp vô hạn.
+            # Keep the chosen profile for the retry. The router decides when to switch.
             return self._call_agy_direct(
                 system_prompt, user_prompt, job_dir=job_dir,
                 video_proxy_path=video_proxy_path, sheets_dir=sheets_dir, prefer_tier=prefer_tier,
-                max_attempts=(1 if session.strict else 2),
+                max_attempts=1,
                 preferred_model=str(live_cfg.get("agy_preferred_model") or ""),
             )
         if provider.startswith("pool:"):
@@ -365,7 +461,7 @@ class LLMClient:
 
             entry = pool_entry(provider, live_cfg)
             if not entry:
-                raise RuntimeError("API đã chọn bị tắt hoặc không còn trong Sheet.")
+                raise ApiCallError("API đã chọn bị tắt hoặc không còn trong Sheet.", kind="unavailable")
             if video_proxy_path and not sheets_dir:
                 raise RuntimeError("API này cần ảnh phân cảnh để phân tích video.")
             return call_api_entry(
@@ -397,15 +493,11 @@ class LLMClient:
                     )
                 except Exception as exc:
                     last_ar_err = str(exc)
-                    ar_l = last_ar_err.lower()
-                    is_ar_key_err = any(
-                        w in ar_l for w in ("401", "402", "429", "quota", "balance", "unauthorized", "invalid", "inactive", "rate_limit")
-                    )
-                    if not is_ar_key_err or ki >= len(ar_keys):
+                    if (self._is_cancelled_error(exc) or _failure_kind(exc) != "account"
+                            or session.strict or ki >= len(ar_keys)):
                         raise
                     logger.warning(
-                        "⚠️ [AGENTROUTER] Key #%d/%d lỗi/hết hạn (%s) → chuyển sang key tiếp theo...",
-                        ki, len(ar_keys), last_ar_err[:120],
+                        "⚠️ [AGENTROUTER] Key #%d/%d không khả dụng, thử key tiếp theo.", ki, len(ar_keys),
                     )
             raise RuntimeError(f"AgentRouter thất bại: {last_ar_err}")
         if provider == "xingchi":
@@ -420,7 +512,7 @@ class LLMClient:
                 job_dir=job_dir,
                 sheets_dir=sheets_dir,
                 prefer_tier=prefer_tier,
-                allow_outage_fallback=False,
+                allow_outage_fallback=False, allow_key_rotation=not session.strict,
             )
         raise RuntimeError(f"Provider không hỗ trợ: {provider}")
 
@@ -432,9 +524,18 @@ class LLMClient:
         video_proxy_path: str = "",
         sheets_dir: str = "",
         prefer_tier: str = "low",
-        *,
-        _require_json: bool = False,
+        *, adaptive_vision: bool = False,
     ) -> str:
+        if analysis_enabled() and sheets_dir and (Path(sheets_dir) / 'shot_sheets.json').is_file():
+            # A planner requesting one answer may not safely merge multiple independent plans.
+            # Stage a bounded, uniformly sampled subset and expose its true labels to all backends.
+            from review_engine.source_evidence import representative_sheets, staged_sheets
+            root = Path(sheets_dir)
+            with staged_sheets(root, representative_sheets(root)) as (folder, timeline):
+                note = ('Only IDs in the image index above are visible. Other timestamps and IDs in '
+                        'the plan are textual context, never visual proof.')
+                return self.ask_text(system_prompt, f'{timeline}\n{note}\n{user_prompt}', job_dir,
+                                     video_proxy_path, str(folder), prefer_tier, adaptive_vision=adaptive_vision)
         with self._route_lock:
             live_cfg = load_config()
             if self._allow_hot_switch:
@@ -453,13 +554,13 @@ class LLMClient:
             return self._ask_text_via_route(
                 session, live_cfg, system_prompt, user_prompt,
                 job_dir=job_dir, video_proxy_path=video_proxy_path,
-                sheets_dir=sheets_dir, prefer_tier=prefer_tier, require_json=_require_json,
+                sheets_dir=sheets_dir, prefer_tier=prefer_tier, adaptive_vision=adaptive_vision,
             )
 
         if self.backend == "claude":
             return self._call_claude_cli(system_prompt, user_prompt, job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier)
         if self.backend == "gemini":
-            return self._call_gemini_rest(system_prompt, user_prompt)
+            return self._call_gemini_rest(system_prompt, user_prompt, sheets_dir=sheets_dir)
         if self.backend == "openai":
             return self._call_openai_rest(system_prompt, user_prompt, sheets_dir=sheets_dir)
 
@@ -468,14 +569,14 @@ class LLMClient:
     @staticmethod
     def _analyze_shot_sheets_via_agy(system_prompt: str, user_prompt: str, sheets_dir: str, prefer_tier: str = "low",
                                      max_attempts: int | None = None, preferred_model: str = "") -> str:
-        """Send 5x5 labeled Shot Contact Sheets (S001..Sxxx) directly to Antigravity CLI."""
+        """Send labeled shot contact sheets directly to Antigravity CLI."""
         exe = AntigravityProcessor.ensure_installed()
         sdir = Path(sheets_dir).resolve()
         sheet_files = sorted(f.name for f in sdir.glob("shot_sheet_*.jpg"))
         req_file = sdir / "agy_shot_request.txt"
         body = (
-            f"SHOT CONTACT SHEETS ({len(sheet_files)} high-res 5x5 grids): {', '.join(sheet_files)}\n"
-            "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot.\n"
+            f"SHOT CONTACT SHEETS ({len(sheet_files)} grids): {', '.join(sheet_files)}\n"
+            "Use the IDs and times as labelled. Repeated IDs in a row are frames of the same shot.\n"
             "Also inspect 'shot_timeline.txt' in this directory for exact shot timestamps & dialogue.\n"
             "Do NOT edit files or run commands. Return ONLY the requested JSON.\n\n"
             f"SYSTEM:\n{system_prompt}\n\nUSER:\n{user_prompt}\n"
@@ -483,8 +584,8 @@ class LLMClient:
         req_file.write_text(body, encoding="utf-8")
 
         short_prompt = (
-            f"Read agy_shot_request.txt, inspect shot_timeline.txt and the 5x5 shot contact sheets "
-            f"({sheet_files[0]} to {sheet_files[-1]}) to understand every visual shot S001..Sxxx. "
+            f"Read agy_shot_request.txt, inspect shot_timeline.txt and the shot contact sheets "
+            f"({sheet_files[0]} to {sheet_files[-1]}) to understand every visual shot. "
             "Return ONLY the required JSON immediately."
             if sheet_files
             else "Read agy_shot_request.txt and shot_timeline.txt, and return ONLY the required JSON."
@@ -504,7 +605,7 @@ class LLMClient:
                 effort=prof.get("effort", ""),
                 add_dir=str(sdir),
             )
-            logger.info("🎬 [AGY SHOT SHEETS] Gửi %d lưới 5×5 tới %s...", len(sheet_files), prof["label"])
+            logger.info("🎬 [AGY SHOT SHEETS] Gửi %d bảng ảnh tới %s...", len(sheet_files), prof["label"])
             try:
                 from core import cancel_manager
 
@@ -625,8 +726,12 @@ class LLMClient:
             tl = sdir / "shot_timeline.txt"
             if tl.is_file():
                 timeline_txt = tl.read_text(encoding="utf-8", errors="ignore")[:18000]
+                if analysis_enabled() and timeline_txt and len(all_sheets) > 8:
+                    raise ApiCallError('Cần chia lô theo bản đồ ảnh.', kind='request', reduce_images=True)
 
         keep_full_hd = bool(load_config().get("max_quality_ai", False))
+        if analysis_enabled() and sheets_dir and (Path(sheets_dir) / '.hq').is_file():
+            keep_full_hd = True
         is_chat_completions = "deepseek" in (model_name or "").lower()
         effort = "high" if prefer_tier == "max" else ("medium" if prefer_tier == "high" else "low")
 
@@ -661,10 +766,11 @@ class LLMClient:
                         "type": "input_image",
                         "image_url": f"data:image/jpeg;base64,{b64}",
                     })
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if analysis_enabled():
+                        raise ApiCallError('Không đọc được lưới ảnh khi gửi AI.', kind='request') from exc
             ft = f"{system_prompt.strip()}\n\n{user_prompt.strip()}"
-            if timeline_txt:
+            if timeline_txt and (not analysis_enabled() or not user_prompt.startswith(timeline_txt)):
                 ft += f"\n\nSHOT TIMELINE INDEX:\n{timeline_txt}"
             parts.append({"type": "input_text", "text": ft})
             if is_chat_completions:
@@ -689,7 +795,9 @@ class LLMClient:
             return parts, ft, pay, u
 
         n_sheets = len(raw_sheets)
-        if n_sheets >= 9:
+        if analysis_enabled() and keep_full_hd and n_sheets and n_sheets <= 6:
+            raw_plans = [(n_sheets, 0, 88)]
+        elif n_sheets >= 9:
             raw_plans: list[tuple[int, int, int]] = [(8, 900, 74), (6, 800, 72), (4, 720, 68)]
         elif n_sheets >= 5:
             raw_plans = [(8, 1024, 78), (6, 800, 72), (4, 720, 68)]
@@ -711,7 +819,7 @@ class LLMClient:
             "User-Agent": "codex_cli_rs/0.172.0",
         }
 
-        req_timeout: Any = (15, 150) if raw_sheets else 300
+        req_timeout = (45 if raw_sheets else 15, ANALYSIS_READ_TIMEOUT)
         mode_lbl = f"VISION ({len(content_parts)-1} lưới)" if len(content_parts) > 1 else "TEXT"
         logger.info("🚀 [AGENTROUTER %s] Gửi tới %s (%s, effort=%s)...", mode_lbl, model_name, base_url, effort)
 
@@ -767,8 +875,10 @@ class LLMClient:
         last_err = ""
         total_attempts = max(1, int(max_attempts))
         plan_idx = 0
-        # Vision: nếu lỗi tạm thời (timeout / proxy / 5xx / 413) thì tự hạ ảnh xuống plan nhỏ hơn
-        # rồi gửi lại NGAY, kể cả khi route chính chỉ cho 1 attempt/key.
+        # Preserve every label for indexed vision. Its caller can split the images
+        # and matching timeline together. Legacy unindexed galleries may shrink.
+        if analysis_enabled() and timeline_txt:
+            plans = plans[:1]
         max_plan_retries = (len(plans) - 1) if raw_sheets else 0
         attempts_used = 0
         while attempts_used < total_attempts + max_plan_retries:
@@ -801,6 +911,8 @@ class LLMClient:
                         return txt
                     last_err = f"Phản hồi rỗng từ AgentRouter: {str(data)[:240]}"
                 else:
+                    if analysis_enabled() and r.status_code == 413 and raw_sheets:
+                        raise ApiCallError('Lô ảnh quá lớn (HTTP 413).', kind='request', reduce_images=True)
                     last_err = f"HTTP {r.status_code}: {(r.text or '')[:300]}"
                     # Auto-sanitize & retry on AgentRouter when Chinese gateway WAF triggers `400 content-blocked`!
                     if r.status_code == 400 and "content-blocked" in (r.text or "").lower():
@@ -920,10 +1032,11 @@ class LLMClient:
                         "type": "input_image",
                         "image_url": f"data:image/jpeg;base64,{b64}",
                     })
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if analysis_enabled():
+                        raise ApiCallError('Không đọc được lưới ảnh khi gửi AI.', kind='request') from exc
             user_text = user_prompt.strip()
-            if timeline_txt:
+            if timeline_txt and (not analysis_enabled() or not user_prompt.startswith(timeline_txt)):
                 user_text = f"SHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n{user_text}"
             if c_parts:
                 c_parts.append({"type": "input_text", "text": user_text})
@@ -944,7 +1057,12 @@ class LLMClient:
             return pay, max(0, len(c_parts) - 1) if c_parts else 0
 
         keep_full_hd = bool(load_config().get("max_quality_ai", False))
-        init_max_w = 960 if len(raw_sheets) >= 4 else (1280 if (len(raw_sheets) >= 2 and not keep_full_hd) else 0)
+        if analysis_enabled() and sheets_dir and (Path(sheets_dir) / '.hq').is_file():
+            keep_full_hd = True
+        if analysis_enabled():
+            init_max_w = 0 if keep_full_hd else (960 if len(raw_sheets) >= 4 else 1280)
+        else:
+            init_max_w = 960 if len(raw_sheets) >= 4 else (1280 if (len(raw_sheets) >= 2 and not keep_full_hd) else 0)
         init_q = 76 if len(raw_sheets) >= 4 else 82
         payload, n_imgs = _build_xingchi_payload(max_imgs=6, max_w=init_max_w, jpg_q=init_q)
         effort = payload["reasoning"]["effort"]
@@ -959,7 +1077,7 @@ class LLMClient:
 
         last_err = ""
         retry_waits = (5, 12, 20, 30)
-        max_attempts = len(retry_waits) + 1
+        max_attempts = 1 if fast_fail_503 else len(retry_waits) + 1
         for attempt in range(1, max_attempts + 1):
             cancel_manager.check_cancelled()
             # Adaptive payload shrink on retry if a large Vision batch hit upstream_error / premature close
@@ -969,9 +1087,12 @@ class LLMClient:
                 payload, n_imgs = _build_xingchi_payload(max_imgs=retry_imgs, max_w=retry_w, jpg_q=70)
                 logger.info("📉 [XINGCHIAPI VISION Retry %d] Tự hạ nhẹ còn %d lưới (%dpx) để vượt nghẽn proxy...", attempt, n_imgs, retry_w)
             try:
-                with requests.post(url, headers=headers, json=payload, timeout=(20, 240), stream=True) as r:
+                with requests.post(url, headers=headers, json=payload,
+                                   timeout=(45 if n_imgs else 20, ANALYSIS_READ_TIMEOUT), stream=True) as r:
                     r.encoding = "utf-8"
                     if r.status_code != 200:
+                        if analysis_enabled() and r.status_code == 413 and raw_sheets:
+                            raise ApiCallError('Lô ảnh quá lớn (HTTP 413).', kind='request', reduce_images=True)
                         err_body = (r.text or "")[:320]
                         last_err = f"HTTP {r.status_code}: {err_body}"
                         if r.status_code in (400, 401, 402, 403, 404, 429):
@@ -1024,24 +1145,12 @@ class LLMClient:
                         logger.info("✅ [XINGCHIAPI %s] Hoàn tất (%d ký tự).", model_name, len(txt))
                         return txt
                     last_err = "XingchiAPI trả phản hồi rỗng."
-            except RuntimeError:
+            except (RuntimeError, InterruptedError):
                 raise
             except Exception as exc:
                 last_err = str(exc)
-            err_low = last_err.lower()
-            is_server_503 = any(
-                w in err_low
-                for w in (
-                    "http 503", "http 502", "http 504", "http 500",
-                    "temporarily unavailable", "upstream_error", "upstream request failed",
-                    "nameresolutionerror", "failed to resolve",
-                )
-            )
-            # When server-wide 503/502/504/upstream/DNS outage hits, retry at most once (2s) then fail fast!
-            if fast_fail_503 and is_server_503 and attempt >= 2:
-                break
             if attempt < max_attempts:
-                wait_s = 2 if (fast_fail_503 and is_server_503) else retry_waits[attempt - 1]
+                wait_s = retry_waits[attempt - 1]
                 logger.warning("⚠️ [XINGCHIAPI] Lần %d/%d gặp lỗi tạm thời (%s) — tự gọi lại sau %ds...", attempt, max_attempts, last_err[:180], wait_s)
                 time.sleep(wait_s)
         raise RuntimeError(f"XingchiAPI ({model_name}) thất bại sau {attempt} lần thử: {last_err}")
@@ -1055,6 +1164,7 @@ class LLMClient:
         sheets_dir: str = "",
         prefer_tier: str = "low",
         allow_outage_fallback: bool = True,
+        allow_key_rotation: bool = True,
     ) -> str:
         """Legacy settings without a Sheet snapshot. Only the session may change AI."""
         keys = keys_from_cfg(live_cfg, "codex_api_key", "codex_api_keys")
@@ -1073,12 +1183,8 @@ class LLMClient:
                     prefer_tier=prefer_tier, fast_fail_503=True,
                 )
             except Exception as exc:
-                message = str(exc).lower()
-                key_error = any(word in message for word in (
-                    "401", "402", "403", "429", "rate_limit", "rate limit", "user_inactive",
-                    "not active", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key",
-                ))
-                if self._is_cancelled_error(exc) or not key_error or index == len(keys):
+                if (self._is_cancelled_error(exc) or _failure_kind(exc) != "account"
+                        or not allow_key_rotation or index == len(keys)):
                     raise
                 logger.warning("XingchiAPI lỗi key #%d, thử key #%d.", index, index + 1)
         raise RuntimeError("Không có key XingchiAPI khả dụng.")
@@ -1105,7 +1211,7 @@ class LLMClient:
             prefix = "agentrouter" if provider == "agentrouter" else "codex"
             cfg[prefix + "_api_key"] = ""
             cfg[prefix + "_api_keys"] = override_keys
-        result = probe_provider(provider, cfg, force=True)
+        result = probe_selection(provider, cfg)
         return result.ok, result.short_detail()
 
     @staticmethod
@@ -1199,7 +1305,7 @@ class LLMClient:
                 f"ATTACHED SHOT CONTACT SHEETS ({len(sheet_paths)} grids — use the Read tool to inspect EVERY image below before answering):\n"
                 + "\n".join(f"- {sp}" for sp in sheet_paths)
             )
-        if timeline_txt:
+        if timeline_txt and (not analysis_enabled() or not user_prompt.startswith(timeline_txt)):
             header_parts.append(f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}")
 
         full_prompt = (
@@ -1408,7 +1514,8 @@ class LLMClient:
             return True, f"Đã cài {label} thành công tại: {exe}"
         return True, f"Đã cài gói {pkg} xong! Hãy bấm Kiểm tra hoặc khởi động lại app."
 
-    def _call_gemini_rest(self, system_prompt: str, user_prompt: str) -> str:
+    def _call_gemini_rest(self, system_prompt: str, user_prompt: str, sheets_dir: str = "") -> str:
+        import base64
         import requests
 
         api_key = str(self.cfg.get("gemini_api_key") or "").strip()
@@ -1416,12 +1523,22 @@ class LLMClient:
             raise RuntimeError("Thiếu gemini_api_key trong config.json.")
         model = str(self.cfg.get("gemini_model") or "gemini-2.5-flash").strip()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        if sheets_dir:
+            images = sorted(Path(sheets_dir).glob('shot_sheet_*.jpg'))
+            if not images:
+                raise ValueError('Thiếu bảng ảnh để đối chiếu với lời kể.')
+            for jpg in images:
+                parts.append({'inlineData': {'mimeType': 'image/jpeg',
+                                             'data': base64.b64encode(jpg.read_bytes()).decode('ascii')}})
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
         }
-        resp = requests.post(url, json=payload, timeout=180)
+        resp = requests.post(url, json=payload, timeout=(45 if sheets_dir else 15, ANALYSIS_READ_TIMEOUT))
+        if analysis_enabled() and resp.status_code == 413 and sheets_dir:
+            raise VisionBatchError('Lô ảnh quá lớn (HTTP 413).')
         resp.raise_for_status()
         data = resp.json()
         return data["candidates"][0]["content"]["parts"][0]["text"]
@@ -1439,7 +1556,7 @@ class LLMClient:
         url = f"{base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-        # Multimodal Vision support: attach 5x5 Shot Contact Sheets + shot_timeline.txt if sheets_dir provided
+        # Attach labelled shot contact sheets and the associated timeline.
         user_content: Any = user_prompt
         sheet_count = 0
         if sheets_dir and os.path.isdir(sheets_dir):
@@ -1454,10 +1571,10 @@ class LLMClient:
                     timeline_txt = ""
             parts: list[dict[str, Any]] = []
             text_header = (
-                f"SHOT CONTACT SHEETS ({len(sheet_files)} 5x5 grids). "
-                "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot.\n"
+                f"SHOT CONTACT SHEETS ({len(sheet_files)} grids). "
+                "Use the IDs and times as labelled. Repeated IDs in a row are frames of the same shot.\n"
             )
-            if timeline_txt:
+            if timeline_txt and (not analysis_enabled() or not user_prompt.startswith(timeline_txt)):
                 text_header += f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n"
             parts.append({"type": "text", "text": text_header + user_prompt})
             for sf in sheet_files:
@@ -1468,13 +1585,14 @@ class LLMClient:
                         "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"},
                     })
                     sheet_count += 1
-                except Exception:
-                    continue
+                except Exception as exc:
+                    if analysis_enabled():
+                        raise ValueError('Không đọc được lưới ảnh khi gửi AI.') from exc
             if sheet_count > 0:
                 user_content = parts
 
         if sheet_count > 0:
-            logger.info("🤖 [CHATGPT VISION] Gửi %d lưới 5×5 tới %s...", sheet_count, model)
+            logger.info("🤖 [CHATGPT VISION] Gửi %d bảng ảnh tới %s...", sheet_count, model)
         else:
             logger.info("🤖 [CHATGPT API] Gửi yêu cầu tới %s...", model)
 
@@ -1493,7 +1611,10 @@ class LLMClient:
         last_err: Exception | None = None
         for attempt in range(1, 4):
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=240)
+                resp = requests.post(url, headers=headers, json=payload,
+                                     timeout=(45 if sheet_count else 15, ANALYSIS_READ_TIMEOUT))
+                if analysis_enabled() and resp.status_code == 413 and sheet_count:
+                    raise VisionBatchError('Lô ảnh quá lớn (HTTP 413).')
                 if resp.status_code == 401:
                     raise RuntimeError("OpenAI API Key không hợp lệ hoặc đã hết hạn (HTTP 401).")
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
@@ -1510,6 +1631,8 @@ class LLMClient:
                 logger.info("✅ [CHATGPT API] Hoàn tất (%d ký tự).", len(txt))
                 return txt
             except Exception as exc:
+                if analysis_enabled() and isinstance(exc, (VisionBatchError, InterruptedError)):
+                    raise
                 last_err = exc
                 if attempt < 3 and "401" not in str(exc):
                     time.sleep(2.0 * attempt)

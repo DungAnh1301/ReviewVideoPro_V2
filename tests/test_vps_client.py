@@ -180,6 +180,20 @@ class VPSLoginTests(unittest.TestCase):
         self.assertEqual(options["headers"]["Accept-Encoding"], "identity")
 
     @patch("core.vps_client.requests.Session")
+    def test_new_stream_updates_publication_cutoff_and_marks_queued_callbacks(self, factory):
+        videos = []
+        self.client.on_new_video = videos.append
+        response = factory.return_value.get.return_value.__enter__.return_value
+        response.status_code = 200
+        for ts, video in [(100, 'old00000001'), (140, 'new00000001')]:
+            response.iter_lines.return_value = ['event: video_ready', 'data: {"video_id":"' + video + '"}', '']
+            with patch('core.vps_client.time.time', return_value=ts):
+                self.client._stream_once(threading.Event())
+            self.assertEqual(self.client.stream_since, ts)
+            self.assertEqual(videos[-1]['_stream_generation'], self.client.stream_generation)
+        self.assertNotEqual(videos[0]['_stream_generation'], videos[1]['_stream_generation'])
+
+    @patch("core.vps_client.requests.Session")
     def test_short_stream_resets_back_off_until_heartbeat_and_keep_login(self, factory):
         waits, logs = [], []
         stop = self.client._stop_event
@@ -327,7 +341,163 @@ class VPSLoginTests(unittest.TestCase):
         self.assertEqual(factory.call_count, 2)
 
 
+class VPSChannelScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.session = MagicMock(headers={}, cookies={})
+        self.client = ConvitconVPSClient(self.session)
+        self.addCleanup(self.client.close)
+        self.client.on_auth_expired = Mock()
+        self.channel_id = "UCAbCdEfGhIjKlMnOpQrStUv"
+        self.payload = {self.channel_id: {
+            "slot_text": "08:00–08:30",
+            "rate_badge_text": "7 video/7 ngày · TB 1 video/ngày",
+            "daily_regular": True,
+            "daily_active_days": 7,
+            "next_est_utc": "2026-12-29T01:00:00+00:00",
+        }}
+
+    def test_reads_raw_uc_mapping_with_the_existing_session(self):
+        self.session.get.return_value = FakeResponse(200, self.payload)
+        ok, schedules, message = self.client.fetch_channel_schedules_checked()
+        self.assertTrue(ok, message)
+        self.assertEqual(schedules, self.payload)
+        self.assertIn(self.channel_id, schedules)
+        self.session.get.assert_called_once_with(
+            DEFAULT_SERVER_URL + "/api/channel_schedules", timeout=8,
+        )
+        self.session.post.assert_not_called()
+
+    def test_empty_schedule_mapping_is_a_success(self):
+        self.session.get.return_value = FakeResponse(200, {})
+        self.assertEqual(self.client.fetch_channel_schedules_checked(), (True, {}, ""))
+
+    def test_rejects_malformed_mapping_and_error_objects(self):
+        for payload in ([], None, "<html>Login</html>", {"status": "error"},
+                        {"status": {}}, {self.channel_id: []},
+                        {self.channel_id: {}}, {self.channel_id: {"slot_text": 8}}):
+            with self.subTest(payload=payload):
+                self.session.get.return_value = FakeResponse(200, payload)
+                ok, schedules, message = self.client.fetch_channel_schedules_checked()
+                self.assertFalse(ok)
+                self.assertEqual(schedules, {})
+                self.assertIn("định dạng", message)
+        self.client.on_auth_expired.assert_not_called()
+
+    def test_rejects_non_json_and_followed_login_redirect(self):
+        response = Mock(status_code=200, history=[])
+        response.json.side_effect = ValueError("HTML login page")
+        self.session.get.return_value = response
+        self.assertIn("JSON", self.client.fetch_channel_schedules_checked()[2])
+        response.json.reset_mock()
+        response.history = [FakeResponse(302, {})]
+        self.assertIn("chuyển hướng", self.client.fetch_channel_schedules_checked()[2])
+        response.json.assert_not_called()
+
+    def test_unsupported_endpoint_and_http_errors_keep_the_session(self):
+        for status in (404, 302, 503):
+            with self.subTest(status=status):
+                self.session.get.return_value = FakeResponse(status, {})
+                ok, schedules, message = self.client.fetch_channel_schedules_checked()
+                self.assertFalse(ok)
+                self.assertEqual(schedules, {})
+                self.assertIn(str(status), message)
+                self.assertFalse(self.client.auth_expired)
+                if status == 404:
+                    self.assertIn("chưa hỗ trợ", message)
+        self.client.on_auth_expired.assert_not_called()
+
+    @patch("core.vps_client.time.sleep")
+    def test_schedule_read_retries_transient_reset(self, sleep):
+        self.session.get.side_effect = [
+            requests.ConnectionError("10054"), FakeResponse(200, self.payload),
+        ]
+        self.assertEqual(self.client.fetch_channel_schedules_checked(), (True, self.payload, ""))
+        self.assertEqual(self.session.get.call_count, 2)
+        sleep.assert_called_once_with(0.25)
+
+    def test_schedule_read_recovers_expired_auth_once(self):
+        self.client.resolve_working_url = Mock(return_value=(True, DEFAULT_SERVER_URL))
+        self.session.post.return_value = FakeResponse(200, {"status": "success", "username": "watch"})
+        self.assertTrue(self.client.login(DEFAULT_SERVER_URL, "watch", "test-password")[0])
+        self.session.get.side_effect = [FakeResponse(401, {}), FakeResponse(200, self.payload)]
+        self.assertEqual(self.client.fetch_channel_schedules_checked(), (True, self.payload, ""))
+        self.assertEqual(self.session.post.call_count, 2)
+        self.assertEqual(self.session.get.call_count, 2)
+        self.client.on_auth_expired.assert_not_called()
+
+    def test_close_during_schedule_read_discards_late_reply(self):
+        def close_during_request(*args, **kwargs):
+            self.client.close()
+            return FakeResponse(200, self.payload)
+
+        self.session.get.side_effect = close_during_request
+        ok, schedules, message = self.client.fetch_channel_schedules_checked()
+        self.assertFalse(ok)
+        self.assertEqual(schedules, {})
+        self.assertIn("dừng", message)
+
+    def test_auth_expiry_during_json_decode_discards_late_reply(self):
+        response = Mock(status_code=200, history=[])
+
+        def expire_during_decode():
+            self.client.auth_expired = True
+            return self.payload
+
+        response.json.side_effect = expire_during_decode
+        self.session.get.return_value = response
+        self.assertFalse(self.client.fetch_channel_schedules_checked()[0])
+
+
 class VPSClientNoteTests(unittest.TestCase):
+    def test_new_channels_use_backup_note_for_default_empty_and_legacy_labels(self):
+        for note in (None, "", "   ", "DeviceNoName", "Dự bị"):
+            with self.subTest(note=note):
+                session = FakeSession()
+                client = ConvitconVPSClient(session)
+                if note is None:
+                    ok, message = client.add_channel("@new")
+                else:
+                    ok, message = client.add_channel("@new", note)
+                self.assertTrue(ok, message)
+                self.assertEqual(session.post_calls[0][1], {"url": "@new", "note": "Dự bị"})
+
+    def test_default_note_is_never_used_as_a_channel_name_for_registration(self):
+        client = ConvitconVPSClient(FakeSession())
+        other = {"id": 1, "channel_id": "UC000000000000000000001", "channel_name": "Dự bị", "channel_url": "@other"}
+        new = {"id": 2, "channel_id": "UC000000000000000000002", "channel_url": "@new"}
+        client._read_my_channels = Mock(side_effect=[(True, [other], "ok"), (True, [other, new], "ok")])
+        client.add_channel = Mock(return_value=(True, "added"))
+        ok, remote, message = client.ensure_channel("@new")
+        self.assertTrue(ok, message)
+        self.assertEqual(remote, new)
+        client.add_channel.assert_called_once_with("@new", "Dự bị")
+
+    def test_default_and_legacy_notes_become_plain_nicknames(self):
+        nick = "chloe.smith5924"
+        for existing in ("", "DeviceNoName", "Dự bị", "V2 Nick: old", "DeviceNoName | V2 Nick: old",
+                         f"DeviceNoName | V2 Nick: {nick}", nick):
+            with self.subTest(existing=existing):
+                self.assertEqual(merge_v2_nicknames_into_note(existing, [nick]), nick)
+
+    def test_plain_nicknames_are_deduplicated_and_fit_the_web_field(self):
+        names = [" first ", "", "FIRST", "@second"]
+        note = merge_v2_nicknames_into_note("DeviceNoName", names)
+        self.assertEqual(note, "first, @second")
+        self.assertEqual(merge_v2_nicknames_into_note(note, names), note)
+        self.assertEqual(merge_v2_nicknames_into_note("", ["x" * 250, "second"]), "x" * 250 + ", +1")
+        self.assertEqual(merge_v2_nicknames_into_note("DeviceNoName", []), "Dự bị")
+
+    def test_only_replace_the_last_synced_plain_note_if_it_is_unchanged(self):
+        self.assertEqual(
+            merge_v2_nicknames_into_note("old.nick", ["new.nick"], previous_nick_note="old.nick"),
+            "new.nick",
+        )
+        self.assertEqual(
+            merge_v2_nicknames_into_note("Máy 2", ["new.nick"], previous_nick_note="old.nick"),
+            "Máy 2 | V2 Nick: new.nick",
+        )
+        self.assertEqual(merge_v2_nicknames_into_note("Máy 2 | V2 Nick: new.nick", []), "Máy 2")
+
     def test_matching_channel_prefers_channel_id_over_duplicate_name(self):
         channels = [
             {"channel_id": "UC9999999999abcd", "channel_name": "Same name"},

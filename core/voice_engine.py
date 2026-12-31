@@ -15,6 +15,9 @@ from typing import Any
 
 import core  # ensures sys.path includes core/ and vendor/capcut_tts/
 
+from core import cancel_manager
+from review_engine.review_features import analysis_enabled
+
 logger = logging.getLogger("VoiceEngine")
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -67,6 +70,112 @@ def probe_audio_duration(audio_path: str | Path) -> float:
         return float(val) if val else 0.0
     except Exception:
         return 0.0
+
+
+def _decode_whisper_audio(src: str):
+    """Decode once to Whisper's native mono PCM. PyAV 19 removed metadata_errors."""
+    import numpy as np
+
+    cancel_manager.check_cancelled()
+    cmd = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', str(src),
+           '-map', '0:a:0', '-vn', '-sn', '-dn', '-ac', '1', '-ar', '16000',
+           '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1']
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW) as proc:
+        cancel_manager.register_proc(proc)
+        try:
+            data, err = proc.communicate()
+        finally:
+            cancel_manager.unregister_proc(proc)
+    cancel_manager.check_cancelled()
+    if proc.returncode or not data or len(data) % 2:
+        reason = (err or b'').decode('utf-8', 'replace')[-400:].strip()
+        raise ValueError(f'Không đọc được âm thanh cho Whisper. {reason}')
+    # Match the signed 16-bit downmix used by faster-whisper before normalization.
+    samples = np.frombuffer(data, dtype='<i2').astype(np.float32)
+    samples *= 1 / 32768.0
+    return samples
+
+
+# Retrying a missing cuBLAS DLL a second time in one process can hang CTranslate2.
+_whisper_cuda_missing = False
+
+
+def _record_speech_language(info, speech_info):
+    if speech_info is None:
+        return
+    code = getattr(info, 'language', '')
+    probability = getattr(info, 'language_probability', 0)
+    if isinstance(code, str) and isinstance(probability, (int, float)) and probability >= .8:
+        speech_info['language'] = code
+
+
+def _whisper_segments(src, model_size, device, *, batch_size=1, speech_info=None, **options):
+    """Consume the lazy iterator before accepting any segments from a device."""
+    global _whisper_cuda_missing
+    from faster_whisper import WhisperModel
+
+    audio = _decode_whisper_audio(src)
+
+    def collect(segments):
+        result = []
+        for seg in segments:
+            cancel_manager.check_cancelled()
+            result.append(seg)
+        cancel_manager.check_cancelled()
+        return result
+
+    def run(dev):
+        cancel_manager.check_cancelled()
+        kwargs = dict(device=dev, compute_type='float16' if dev == 'cuda' else 'int8')
+        if batch_size > 1:
+            # Fast Chop normally already has the model. Avoid a Hub lookup on every clip.
+            try:
+                model = WhisperModel(model_size, local_files_only=True, **kwargs)
+            except FileNotFoundError:
+                model = WhisperModel(model_size, **kwargs)
+        else:
+            model = WhisperModel(model_size, **kwargs)
+        if dev == 'cuda' and batch_size > 1:
+            try:
+                from faster_whisper import BatchedInferencePipeline
+
+                pipeline = BatchedInferencePipeline(model=model)
+                segments, info = pipeline.transcribe(audio, batch_size=batch_size, **options)
+                result = collect(segments)
+                if not result or any(getattr(seg, 'words', None) for seg in result):
+                    _record_speech_language(info, speech_info)
+                    return result
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                cancel_manager.check_cancelled()
+                # A missing CUDA runtime needs the existing CPU fallback, not another GPU call.
+                if any(token in str(exc).lower() for token in ('cublas', 'cudnn')):
+                    raise
+                logger.info('Whisper không chạy được theo lô (%s), thử lại từng đoạn.', exc)
+        cancel_manager.check_cancelled()
+        segments, info = model.transcribe(audio, **options)
+        result = collect(segments)
+        _record_speech_language(info, speech_info)
+        return result
+
+    if device != 'auto':
+        return run(device)
+    if _whisper_cuda_missing:
+        return run('cpu')
+    try:
+        return run('cuda')
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        cancel_manager.check_cancelled()
+        message = str(exc).lower()
+        if any(token in message for token in ('cublas', 'cudnn')) and 'dll' in message:
+            _whisper_cuda_missing = True
+        logger.info('Whisper CUDA không khả dụng (%s), thử lại bằng CPU int8.', exc)
+    # A late CUDA error may happen even after the first segment. Reuse the PCM,
+    # discard the partial result and restart once from the beginning on CPU.
+    return run('cpu')
 
 
 def ensure_cuda_dlls() -> None:
@@ -559,8 +668,12 @@ class VoiceEngine:
         out_srt_path: str | Path,
         model_size: str = "small",
         device: str = "auto",
+        *, speech_info: dict | None = None,
     ) -> str:
         """Transcribe media to SRT using faster-whisper with CUDA DLL fix and CPU fallback."""
+        review = analysis_enabled('review')
+        if review:
+            cancel_manager.check_cancelled()
         ensure_cuda_dlls()
         from faster_whisper import WhisperModel
 
@@ -585,27 +698,38 @@ class VoiceEngine:
         except Exception:
             pass
 
-        dev = device
-        compute = "float16"
-        if dev == "auto":
-            try:
-                model = WhisperModel(model_size, device="cuda", compute_type="float16")
-            except Exception:
-                logger.info("Whisper CUDA không khả dụng, chuyển sang CPU int8.")
-                model = WhisperModel(model_size, device="cpu", compute_type="int8")
-        else:
-            compute = "float16" if dev == "cuda" else "int8"
-            model = WhisperModel(model_size, device=dev, compute_type=compute)
+        if not review:
+            dev = device
+            compute = "float16"
+            if dev == "auto":
+                try:
+                    model = WhisperModel(model_size, device="cuda", compute_type="float16")
+                except Exception:
+                    logger.info("Whisper CUDA không khả dụng, chuyển sang CPU int8.")
+                    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            else:
+                compute = "float16" if dev == "cuda" else "int8"
+                model = WhisperModel(model_size, device=dev, compute_type=compute)
 
         try:
-            segments, _info = model.transcribe(src, vad_filter=True)
+            if review:
+                segments = _whisper_segments(src, model_size, device, speech_info=speech_info, vad_filter=True)
+            else:
+                segments, info = model.transcribe(src, vad_filter=True)
+                _record_speech_language(info, speech_info)
             lines: list[str] = []
             for idx, seg in enumerate(segments, start=1):
                 text = (seg.text or "").strip()
                 if not text:
                     continue
                 lines.append(f"{idx}\n{_fmt_srt_time(seg.start)} --> {_fmt_srt_time(seg.end)}\n{text}\n")
+            if review:
+                cancel_manager.check_cancelled()
+        except InterruptedError:
+            raise
         except Exception as exc:
+            if review:
+                cancel_manager.check_cancelled()
             logger.warning("⚠️ Whisper không bóc được lời thoại (%s) → Chuyển sang chế độ đọc hình thuần.", exc)
             lines = []
         out_srt.write_text("\n".join(lines), encoding="utf-8")
@@ -621,8 +745,12 @@ class VoiceEngine:
         max_chars_per_cue: int = 42,
         vad_parameters: dict[str, Any] | None = None,
         max_no_speech_prob: float | None = None,
+        *, batch_size: int = 1,
     ) -> list[dict[str, Any]]:
         """Run local GPU faster-whisper (word_timestamps=True, 0 AI tokens) for exact word-synced CapCut captions."""
+        use_pcm = analysis_enabled('review') or batch_size > 1
+        if use_pcm:
+            cancel_manager.check_cancelled()
         ensure_cuda_dlls()
         from faster_whisper import WhisperModel
 
@@ -630,17 +758,19 @@ class VoiceEngine:
         if not os.path.isfile(src):
             return []
 
-        dev = device
-        if dev == "auto":
-            try:
-                model = WhisperModel(model_size, device="cuda", compute_type="float16")
-            except Exception:
-                model = WhisperModel(model_size, device="cpu", compute_type="int8")
-        else:
-            model = WhisperModel(model_size, device=dev, compute_type=("float16" if dev == "cuda" else "int8"))
+        if not use_pcm:
+            dev = device
+            if dev == "auto":
+                try:
+                    model = WhisperModel(model_size, device="cuda", compute_type="float16")
+                except Exception:
+                    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            else:
+                model = WhisperModel(model_size, device=dev, compute_type=("float16" if dev == "cuda" else "int8"))
 
         lang_arg = (language or "").strip().split("-")[0].lower() or None
         raw_words: list[dict[str, Any]] = []
+        speech_info = {} if not lang_arg else None
         try:
             transcribe_kwargs: dict[str, Any] = {
                 "language": lang_arg,
@@ -649,7 +779,12 @@ class VoiceEngine:
             }
             if vad_parameters:
                 transcribe_kwargs["vad_parameters"] = dict(vad_parameters)
-            segments, _info = model.transcribe(src, **transcribe_kwargs)
+            if use_pcm:
+                segments = _whisper_segments(src, model_size, device, batch_size=batch_size,
+                                             speech_info=speech_info, **transcribe_kwargs)
+            else:
+                segments, info = model.transcribe(src, **transcribe_kwargs)
+                _record_speech_language(info, speech_info)
             for seg in segments:
                 if max_no_speech_prob is not None:
                     nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
@@ -663,7 +798,15 @@ class VoiceEngine:
                     ws = max(0.0, float(getattr(w, "start", 0.0) or 0.0))
                     we = max(ws + 0.04, float(getattr(w, "end", ws + 0.08) or ws + 0.08))
                     raw_words.append({"start": ws, "end": we, "text": wt})
+            if use_pcm:
+                cancel_manager.check_cancelled()
+        except InterruptedError:
+            raise
         except Exception as exc:
+            if use_pcm:
+                cancel_manager.check_cancelled()
+                if batch_size > 1:
+                    raise
             logger.warning("⚠️ Whisper word-alignment gặp lỗi (%s) → dùng timing phụ đề mặc định.", exc)
             return []
 
@@ -714,6 +857,9 @@ class VoiceEngine:
                     _flush()
             buf.append(w)
         _flush()
+        if cues and speech_info and speech_info.get("language"):
+            # Store the track-level result once, alongside the cached source words.
+            cues[0]["detected_language"] = speech_info["language"]
         return cues
 
 

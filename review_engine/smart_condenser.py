@@ -6,7 +6,7 @@ Implements the Carbon + Sol Consensus Architecture:
 - Protected Spans & Transitive Dependency Closure: preserves opening context, action/question, and punchline/payoff.
 - Exact Branch-and-Bound Solver with capped gap-bridging (`5s..18s` max) & honest post-bridge duration accounting.
 - Immutable `SelectionPlan` + Exact Subtitle Time Mapper (`t_new = P_i + (t_src - a_i) / s_i`) supporting
-  `original`, `translate`, and `off` subtitle modes.
+  original-language or disabled subtitles.
 """
 
 from __future__ import annotations
@@ -18,10 +18,12 @@ import math
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 from core.config_manager import atomic_write_json
+from core.source_language import is_vietnamese
 from review_engine.llm_client import LLMClient
 from review_engine.story_comprehension_engine import JUNK_KEYWORDS, parse_srt_cues
 
@@ -437,7 +439,7 @@ def build_editorial_timeline_atoms(
                         "safe_out": round(c_pt, 3),
                         "n_shots": n_sh,
                         "member_cues": [],
-                        "text": f"[HÌNH ẢNH / NHẠC KHÔNG LỜI — {c_pt - cur:.1f}s, {n_sh} cảnh]",
+                        "text": f"[VISUALS / INSTRUMENTAL MUSIC — {c_pt - cur:.1f}s, {n_sh} shots]",
                     })
                     cur = c_pt
             if v_e - cur >= v_min:
@@ -451,7 +453,7 @@ def build_editorial_timeline_atoms(
                     "safe_out": round(v_e, 3),
                     "n_shots": n_sh,
                     "member_cues": [],
-                    "text": f"[HÌNH ẢNH / NHẠC KHÔNG LỜI — {v_e - cur:.1f}s, {n_sh} cảnh]",
+                    "text": f"[VISUALS / INSTRUMENTAL MUSIC — {v_e - cur:.1f}s, {n_sh} shots]",
                 })
         else:
             n_sh = max(1, _count_shots_in(v_s, v_e))
@@ -464,7 +466,7 @@ def build_editorial_timeline_atoms(
                 "safe_out": round(v_e, 3),
                 "n_shots": n_sh,
                 "member_cues": [],
-                "text": f"[KHOẢNG KHÔNG THOẠI / HÀNH ĐỘNG / CHUYỂN CẢNH — {span:.1f}s, {n_sh} cảnh]",
+                "text": f"[NO DIALOGUE / ACTION / TRANSITION — {span:.1f}s, {n_sh} shots]",
             })
 
     if not grouped_speech:
@@ -536,42 +538,56 @@ CONDENSE_VARIANT_STRATEGIES: list[dict[str, str]] = [
         "key": "flash_forward_hook",
         "name": "Đảo Ngược Pha Đỉnh (Flash-Forward Hook)",
         "rule": (
-            "Bản #1 (KHÁC BIỆT NGAY TỪ GIÂY ĐẦU — FLASH-FORWARD): Đưa ĐÚNG 1 đoạn ngắn đắt giá/kịch tính nhất ở giữa hoặc gần cuối (khoảng 7–14 giây, đặt role='hook_flash') "
-            "lên làm đoạn ĐẦU TIÊN để khóa chân người xem & khác hẳn 99% tool cắt xuôi ngoài kia, sau đó mới quay lại cắt gọn mạch giải thích từ đầu đến kết cục!"
+            "Version 1 (flash-forward hook): Open with exactly one striking 7–14 second moment from the middle "
+            "or near the end of the video (role='hook_flash'). Then return to the beginning and follow the story "
+            "chronologically through its resolution."
         ),
     },
     {
         "key": "conflict_reaction_cut",
         "name": "Góc Sự Cố, Căng Thẳng & Phản Ứng",
         "rule": (
-            "Bản #2 (XOÁY VÀO SỰ CỐ & PHẢN ỨNG): Bỏ sạch đoạn mở bài êm ả; "
-            "nhảy thẳng vào pha gặp trục trặc, thử thách, biểu cảm bất ngờ, câu thoại căng thẳng/hài hước nhất mà bản trước lướt qua."
+            "Version 2 (conflict and reaction): Skip the quiet introduction. Go straight to a setback, challenge, "
+            "surprised reaction, or tense or funny line that earlier cuts overlooked."
         ),
     },
     {
         "key": "detail_discovery_cut",
         "name": "Góc Chi Tiết Ẩn & Bước Ngoặt Kỹ Thuật",
         "rule": (
-            "Bản #3 (KHAI THÁC CHI TIẾT MỚI ÍT TRÙNG): Ưu tiên chọn các đoạn hội thoại, thao tác tinh tế, hậu trường hoặc manh mối/bước ngoặt "
-            "CHƯA XUẤT HIỆN ở các bản trước (giảm tối đa trùng lặp thời gian với các bản cũ nhưng vẫn đủ mạch hiểu & kết quả)."
+            "Version 3 (hidden details and technical discoveries): Prioritize dialogue, subtle actions, backstage "
+            "moments, clues or turning points absent from previous cuts. Minimize overlap with earlier selections "
+            "while keeping the story and outcome clear."
         ),
     },
     {
         "key": "fast_contrast_cut",
         "name": "Nhịp Nhanh Đối Lập Trước–Sau",
         "rule": (
-            "Bản #4 (ĐỐI LẬP TRƯỚC–SAU NHỊP NHANH): Mở thẳng bằng sự tương phản mạnh giữa trạng thái ban đầu và biến cố lớn nhất, "
-            "cắt nhịp sắc gọn tập trung vào các bước chuyển trạng thái quyết định thay vì giữ các đoạn đệm dài."
+            "Version 4 (fast before-and-after contrast): Open with a sharp contrast between the initial situation "
+            "and the biggest change. Cut briskly around decisive transitions and remove lengthy filler."
         ),
     },
     {
         "key": "chronological_story",
         "name": "Mạch Chuẩn Mở–Thân–Kết",
         "rule": (
-            "Bản #5 (Mạch xuôi thời gian cô đọng): Vào gọn vấn đề chính → đẩy dần diễn biến & cao trào → khép trọn vẹn bằng kết quả/cú lật cuối."
+            "Version 5 (concise chronological story): Introduce the central problem quickly, build through the "
+            "key developments to the climax, and finish with the complete outcome or final twist."
         ),
     },
 ]
+
+
+def prompt_variant_label(label: str) -> str:
+    """Map only built-in labels saved by older versions. Leave user text intact."""
+    for strategy in CONDENSE_VARIANT_STRATEGIES:
+        name = strategy["name"]
+        if label == name:
+            return strategy["key"]
+        if label.startswith("Smart Condense ") and label.endswith(" — " + name):
+            return label.removesuffix(name) + strategy["key"]
+    return label
 
 
 def _get_condense_variant_strategy(run_index: int) -> dict[str, str]:
@@ -587,25 +603,28 @@ def _build_condense_variant_prompt_block(
     hist = [h for h in (variant_history or []) if isinstance(h, dict)]
     if int(run_index or 1) <= 1 and not hist:
         block = (
-            f"\n🎬 KIỂU KỊCH BẢN MỞ ĐẦU ĐỘC BẢN (KHÁC HẲN TOOL CẮT XUÔI THÔNG THƯỜNG): **{strat['name']}**\n"
+            f"\nOPENING STRATEGY: {strat['key']}\n"
             f"  → {strat['rule']}\n"
         )
         return strat, block
     prev_lines: list[str] = []
     for h in hist[-4:]:
         r_idx = h.get("run_index", "?")
-        st_name = h.get("edit_strategy") or h.get("angle") or ""
+        st_name = prompt_variant_label(str(h.get("edit_strategy") or h.get("angle") or ""))
         hk = h.get("hook_range") or ""
         kr = h.get("kept_ranges") or []
         kr_str = ", ".join(str(x) for x in kr[:8]) if isinstance(kr, list) else str(kr)
-        prev_lines.append(f"  - Bản #{r_idx} ({st_name}): Mở đầu={hk} | Các đoạn đã cắt=[{kr_str}]")
-    hist_txt = "\n".join(prev_lines) if prev_lines else "  (Đã có bản dựng trước — bắt buộc đổi hoàn toàn góc cắt!)"
+        prev_lines.append(f"  - Version #{r_idx} ({st_name}): Opening={hk} | Kept ranges=[{kr_str}]")
+    hist_txt = "\n".join(prev_lines) if prev_lines else "  (An earlier cut exists. Choose a different angle.)"
     block = (
-        f"\n🎭 CHẾ ĐỘ ĐA BIẾN THỂ CHỐNG TRÙNG LẶP — ĐÂY LÀ PHIÊN BẢN #{run_index} TỪ CÙNG 1 VIDEO GỐC!\n"
-        f"• KIỂU KỊCH BẢN BẮT BUỘC CHO BẢN #{run_index}: **{strat['name']}**\n"
+        f"\nALTERNATIVE CUT #{run_index} OF THE SAME SOURCE VIDEO\n"
+        f"Required strategy for version #{run_index}: {strat['key']}\n"
         f"  → {strat['rule']}\n"
-        f"• CÁC BẢN TRƯỚC ĐÃ DỰNG (CẤM LẶP LẠI CÙNG ĐOẠN MỞ ĐẦU & TRÁNH CẮT Y HỆT):\n{hist_txt}\n"
-        "• YÊU CẦU CHỐNG GẬY TRÙNG LẶP: Bắt buộc chọn điểm mở đầu (`segments[0]`) KHÁC HẲN bản trước và ưu tiên khai thác các mảng diễn biến chưa dùng nhiều để người xem thấy đây là một kịch bản dựng hoàn toàn mới!\n"
+        f"PREVIOUS CUTS:\n{hist_txt}\n"
+        "Choose a distinctly different opening (segments[0]). Prioritize underused events and avoid "
+        "repeating the same sequence of cuts so this version tells the story from a fresh angle.\n"
+        "Every version must begin with one brief original-audio flash-forward hook, followed by a "
+        "chronological condensed body. Apply the variation to scene selection within that structure.\n"
     )
     return strat, block
 
@@ -1723,7 +1742,7 @@ def solve_long_block_plan(
         s0 = round(d_src * max(0.0, (1.0 - pct / 100.0) * 0.35), 3)
         e0 = round(min(d_src, s0 + target_src_sec), 3)
         out_d = round((e0 - s0) / spd, 3)
-        blk = SelectedBlock(1, 1, "V1", "", s0, e0, 0.0, out_d, spd, "core_scene", "Nội dung chính", [1])
+        blk = SelectedBlock(1, 1, "V1", "", s0, e0, 0.0, out_d, spd, "core_scene", "Main content", [1])
         return SelectionPlan(
             mode=mode_label,
             total_source_dur_sec=round(d_src, 3),
@@ -1987,12 +2006,18 @@ def map_subtitles_to_condensed_timeline(
     cues_by_source: dict[int, list[dict[str, Any]]],
     blocks: list[SelectedBlock],
     real_block_out_durs: dict[int, float] | None = None,
+    *,
+    words_by_block: dict[int, list[tuple[str, float, float]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Map source cues onto the condensed output timeline via `t_new = P_i + (t_src - a_i) / s_i`.
 
     Updates `P_i` using actual probed clip durations (`real_block_out_durs`) when available so
-    subtitle timestamps never drift across block boundaries!
+    subtitle timestamps never drift across block boundaries. Keep optional word offsets
+    separate from the display text, which may be merged and proofread after mapping.
     """
+    if words_by_block is not None:
+        from review_engine.action_story_voice import _audio_words
+
     mapped: list[dict[str, Any]] = []
     p_cursor = 0.0
 
@@ -2031,6 +2056,18 @@ def map_subtitles_to_condensed_timeline(
                 "text": txt,
                 "block_index": blk.block_index,
             })
+            if words_by_block is not None and c.get("words"):
+                try:
+                    words = list(_audio_words([c]))
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                    # Older caches may contain only sentence timing or incomplete word data.
+                    continue
+                projected = words_by_block.setdefault(blk.block_index, [])
+                for token, start, end in words:
+                    start = max(new_s, p_cursor + (start - a_i) / s_i)
+                    end = min(new_e, p_cursor + (end - a_i) / s_i)
+                    if end > start:
+                        projected.append((token, start, end))
 
         p_cursor = round(p_cursor + b_out_dur, 3)
 
@@ -2042,42 +2079,6 @@ class SmartCondensePlanner:
 
     def __init__(self, llm: LLMClient):
         self.llm = llm
-
-    def translate_mapped_cues(
-        self,
-        mapped_cues: list[dict[str, Any]],
-        target_language: str,
-        job_dir: str | Path,
-    ) -> list[dict[str, Any]]:
-        """Contextual batch translation of kept subtitle cues when `subtitle_mode == 'translate'`."""
-        if not mapped_cues:
-            return []
-        out_cues = copy.deepcopy(mapped_cues)
-        batch_size = 45
-        sys_p = (
-            "Bạn là Biên dịch viên Phụ đề Video chuyên nghiệp. Dịch danh sách câu thoại sang ngôn ngữ đích "
-            "ngắn gọn, tự nhiên, đúng ngữ cảnh nói chuyện đời thực, dễ đọc trên màn hình video. "
-            "GIỮ NGUYÊN số lượng phần tử và `idx`. Chỉ trả về JSON hợp lệ."
-        )
-        for start_i in range(0, len(out_cues), batch_size):
-            chunk = out_cues[start_i : start_i + batch_size]
-            payload = [{"idx": i, "text": c["text"]} for i, c in enumerate(chunk)]
-            usr_p = (
-                f"NGÔN NGỮ ĐÍCH: {target_language}\n"
-                f"DANH SÁCH CÂU CẦN DỊCH:\n{json.dumps(payload, ensure_ascii=False)}\n\n"
-                'TRẢ VỀ JSON: {"items": [{"idx": 0, "text": "bản dịch ngắn gọn tự nhiên"}]}'
-            )
-            try:
-                res = self.llm.ask_json(sys_p, usr_p, job_dir=str(job_dir), prefer_tier="low")
-                items = res.get("items") if isinstance(res, dict) else None
-                if isinstance(items, list):
-                    by_idx = {int(x["idx"]): str(x["text"]).strip() for x in items if isinstance(x, dict) and "idx" in x and str(x.get("text") or "").strip()}
-                    for i, c in enumerate(chunk):
-                        if i in by_idx:
-                            c["text"] = by_idx[i]
-            except Exception as exc:
-                logger.warning("⚠️ Dịch lô phụ đề %d lỗi (%s), giữ nguyên câu gốc.", start_i, exc)
-        return out_cues
 
     @staticmethod
     def _heatmap_bonus(start_sec: float, end_sec: float, heatmap: list[dict[str, Any]]) -> float:
@@ -2104,22 +2105,22 @@ class SmartCondensePlanner:
         out_cues = copy.deepcopy(mapped_cues)
         batch_size = 55
         sys_p = (
-            "Bạn là Biên tập viên Hiệu đính Chính tả Phụ đề chuyên nghiệp.\n"
-            "NHIỆM VỤ: Sửa các lỗi nhận dạng âm thanh (ASR) nghe nhầm tên riêng nhân vật, địa danh, hoặc từ khóa đồng âm sai nghĩa / ngược nghĩa logic "
-            "(ví dụ tên nhân vật/địa danh bị phiên âm sai kiểu 'Qua đa ta cho mi', hoặc từ nối logic bị nghe trật âm như 'thay vì' -> 'theo diện', "
-            "'vụ án' -> 'dụ án', 'khí gas' -> 'khí gà', 'viết ra' -> 'giết ra', 'cố ý' -> 'cuối') dựa trên TIÊU ĐỀ, TÓM TẮT NGỮ CẢNH và MẠCH CÂU LIỀN KỀ.\n"
-            "⚠️ QUY TẮC CỨNG: Chỉ sửa khi từ gốc thực sự là lỗi phát âm/chính tả ASR làm sai tên hoặc sai nghĩa ngữ cảnh; "
-            "GIỮ NGUYÊN 100% giọng điệu tự nhiên của người nói, KHÔNG tự ý xóa câu cảm ơn/chào hỏi thật, KHÔNG viết lại câu, KHÔNG đổi số lượng phần tử `idx`. "
-            "Chỉ trả về JSON hợp lệ."
+            "You proofread subtitles for speech recognition (ASR) errors. Use the video title, context summary "
+            "and neighboring lines to identify misheard names, places and words that change the meaning "
+            "(for example, 'brake' transcribed as 'break' or 'their' as 'there').\n"
+            "Correct only clear transcription or spelling errors. Keep the original spoken language, phrasing "
+            "and tone. Preserve genuine greetings and thanks. Do not translate, paraphrase, add, delete or "
+            "renumber cues. Return only valid JSON."
         )
         for start_i in range(0, len(out_cues), batch_size):
             chunk = out_cues[start_i : start_i + batch_size]
             payload = [{"idx": i, "text": c["text"]} for i, c in enumerate(chunk)]
             usr_p = (
-                f"TIÊU ĐỀ VIDEO: {source_title}\n"
-                f"TÓM TẮT NGỮ CẢNH & NHÂN VẬT: {context_summary[:700]}\n"
-                f"DANH SÁCH PHỤ ĐỀ CẦN RÀ LỖI NGHE NHẦM:\n{json.dumps(payload, ensure_ascii=False)}\n\n"
-                'TRẢ VỀ JSON (chỉ cần liệt kê các `idx` có lỗi cần sửa, hoặc trả đủ): {"fixes": [{"idx": 0, "text": "câu đã sửa đúng chính tả & tên riêng"}]}'
+                f"VIDEO TITLE: {source_title}\n"
+                f"CONTEXT AND CHARACTERS: {context_summary[:700]}\n"
+                f"SUBTITLE CUES TO PROOFREAD:\n{json.dumps(payload, ensure_ascii=False)}\n\n"
+                'RETURN JSON (list corrected indices only, or return all cues): '
+                '{"fixes": [{"idx": 0, "text": "cue with corrected spelling and names"}]}'
             )
             try:
                 res = self.llm.ask_json(sys_p, usr_p, job_dir=str(job_dir), prefer_tier="low")
@@ -2129,7 +2130,17 @@ class SmartCondensePlanner:
                         if isinstance(x, dict) and "idx" in x and str(x.get("text") or "").strip():
                             k = int(x["idx"])
                             if 0 <= k < len(chunk):
-                                chunk[k]["text"] = re.sub(r"\s+", " ", str(x["text"])).strip()
+                                original = chunk[k]["text"]
+                                corrected = re.sub(r"\s+", " ", str(x["text"])).strip()
+                                if corrected == original or is_vietnamese(corrected):
+                                    continue
+                                # A spelling fix must still resemble the actual spoken line, even
+                                # if the rest of the batch is in the correct language.
+                                match = SequenceMatcher(None, original.casefold(), corrected.casefold())
+                                if match.ratio() >= 0.75:
+                                    chunk[k]["text"] = corrected
+            except InterruptedError:
+                raise
             except Exception as exc:
                 logger.warning("⚠️ Hiệu đính phụ đề lô %d bỏ qua (%s).", start_i, exc)
         return out_cues
@@ -2147,12 +2158,12 @@ class SmartCondensePlanner:
         rel_err = abs(delta) / max(1.0, target_src_sec)
 
         lines: list[str] = [
-            f"- Tổng độ dài nguồn: {dur:.1f}s ({_fmt_mmss(dur)})",
-            f"- Thời lượng nguồn MỤC TIÊU cần giữ: {target_src_sec:.1f}s ({_fmt_mmss(target_src_sec)})",
-            f"- Thời lượng nguồn ĐANG GIỮ thực tế: {actual_src:.1f}s ({_fmt_mmss(actual_src)}) → Lệch: {delta:+.1f}s ({rel_err*100:.1f}%)",
-            f"- Tổng số đoạn cắt hiện tại: {len(resolved_segs)} đoạn",
+            f"- Source duration: {dur:.1f}s ({_fmt_mmss(dur)})",
+            f"- Target source duration to keep (target_src_sec): {target_src_sec:.1f}s ({_fmt_mmss(target_src_sec)})",
+            f"- Actual source duration kept: {actual_src:.1f}s ({_fmt_mmss(actual_src)}) → Difference: {delta:+.1f}s ({rel_err*100:.1f}%)",
+            f"- Current segment count: {len(resolved_segs)}",
             "",
-            "CHI TIẾT TỪNG ĐOẠN ĐANG GIỮ (kiểm tra kỹ câu ĐẦU, câu CUỐI và câu NGAY TRƯỚC ĐÓ bị cắt):",
+            "KEPT SEGMENTS (check the opening, ending and immediately preceding omitted line):",
         ]
         auto_flags: list[str] = []
 
@@ -2161,26 +2172,29 @@ class SmartCondensePlanner:
             s_dur = seg["src_end"] - seg["src_start"]
             first_txt = timeline_atoms[si - 1]["text"][:110]
             last_txt = timeline_atoms[ei - 1]["text"][:110]
-            prev_txt = timeline_atoms[si - 2]["text"][:100] if si >= 2 else "(Đầu video)"
+            prev_txt = timeline_atoms[si - 2]["text"][:100] if si >= 2 else "(Start of video)"
             lines.append(
                 f"  #{idx:02d} [{timeline_atoms[si-1]['atom_id']}..{timeline_atoms[ei-1]['atom_id']} | "
-                f"{_fmt_mmss(seg['src_start'])}→{_fmt_mmss(seg['src_end'])} | dài {s_dur:.1f}s | {seg['role']}]\n"
-                f"      • Ngay trước đó (đã cắt): {prev_txt}\n"
-                f"      • Mở đoạn: {first_txt}\n"
-                f"      • Kết đoạn: {last_txt}"
+                f"{_fmt_mmss(seg['src_start'])}→{_fmt_mmss(seg['src_end'])} | duration {s_dur:.1f}s | {seg['role']}]\n"
+                f"      • Preceding line (omitted): {prev_txt}\n"
+                f"      • Opening: {first_txt}\n"
+                f"      • Ending: {last_txt}"
             )
             if idx >= 2 and seg.get("role") != "hook_flash" and resolved_segs[idx - 2].get("role") != "hook_flash":
                 micro_gap = seg["src_start"] - resolved_segs[idx - 2]["src_end"]
                 if 0.8 <= micro_gap < 7.5 and seg["start_idx"] > resolved_segs[idx - 2]["end_idx"] + 1:
                     auto_flags.append(
-                        f"Khe cắt nhỏ {micro_gap:.1f}s trước đoạn #{idx} có nguy cơ làm vụn nhịp kể — hãy nối liền nếu câu bị bỏ là câu dẫn/phản ứng hay, hoặc chỉ cắt bỏ nguyên mảng cảnh phụ >= 12s."
+                        f"The {micro_gap:.1f}s gap before segment #{idx} may interrupt the story. Restore the gap "
+                        "if it contains a useful lead-in or reaction. Remove whole side scenes of at least 12s instead."
                     )
 
         # Omitted gaps >= 5.0s (lowered from 12.0s so 5-11s state-change actions & causal setup beats are ALWAYS audited!)
-        lines.append("\nCÁC KHOẢNG ĐANG BỊ CẮT BỎ (>= 5.0s — kiểm tra xem có cắt mất hành động đổi trạng thái nhân vật, cầu nối nhân quả setup→payoff hay MÀN KẾT CỤC cuối video không):")
+        lines.append("\nOMITTED GAPS (>= 5.0s). Check for missing state changes, causal links between setup and payoff, or the final resolution:")
         prev_e_idx = 0
         prev_e_sec = 0.0
-        for seg in resolved_segs:
+        # A preview from later in the story is intentional. It does not mean
+        # that all earlier scenes have been omitted from the chronological body.
+        for seg in (s for s in resolved_segs if s.get('role') != 'hook_flash'):
             gap_sec = seg["src_start"] - prev_e_sec
             if gap_sec >= 5.0 and seg["start_idx"] > prev_e_idx + 1:
                 g_atoms = timeline_atoms[prev_e_idx : seg["start_idx"] - 1]
@@ -2189,7 +2203,7 @@ class SmartCondensePlanner:
                     for a in (g_atoms[:2] + (g_atoms[-2:] if len(g_atoms) > 2 else []))
                 )
                 lines.append(
-                    f"  ✂️ Bỏ [{g_atoms[0]['atom_id']}..{g_atoms[-1]['atom_id']} | {_fmt_mmss(prev_e_sec)}→{_fmt_mmss(seg['src_start'])} | {gap_sec:.1f}s]: {sample}"
+                    f"  Omitted [{g_atoms[0]['atom_id']}..{g_atoms[-1]['atom_id']} | {_fmt_mmss(prev_e_sec)}→{_fmt_mmss(seg['src_start'])} | {gap_sec:.1f}s]: {sample}"
                 )
             prev_e_idx = seg["end_idx"]
             prev_e_sec = seg["src_end"]
@@ -2203,23 +2217,25 @@ class SmartCondensePlanner:
                 for a in speech_tail[:18]
             )
             lines.append(
-                f"  ⚠️ [ĐOẠN ĐUÔI CUỐI VIDEO ĐANG BỊ BỎ: {t_atoms[0]['atom_id']}..{t_atoms[-1]['atom_id']} | "
+                f"  [OMITTED END OF VIDEO: {t_atoms[0]['atom_id']}..{t_atoms[-1]['atom_id']} | "
                 f"{_fmt_mmss(prev_e_sec)}→{_fmt_mmss(dur)} | {tail_gap:.1f}s]:\n      "
-                + (sample_tail if sample_tail else "(Chỉ có hình ảnh/nhạc không lời)")
+                + (sample_tail if sample_tail else "(Visuals or instrumental music only)")
             )
             if len(speech_tail) >= 4:
                 auto_flags.append(
-                    f"Đoạn đuôi cuối video ({_fmt_mmss(prev_e_sec)}→{_fmt_mmss(dur)}) còn {len(speech_tail)} lượt thoại đang bị bỏ — BẮT BUỘC kiểm tra xem màn giải quyết/bắt hung thủ/kết quả thật sự có nằm ở đây không (chỉ bỏ nhạc ED & giới thiệu tập sau)!"
+                    f"The omitted ending ({_fmt_mmss(prev_e_sec)}→{_fmt_mmss(dur)}) contains {len(speech_tail)} "
+                    "dialogue cues. Check for a resolution, arrest or actual outcome here. Exclude the ending music "
+                    "and next-episode preview."
                 )
 
         if rel_err > 0.11:
             if delta > 0:
                 auto_flags.append(
-                    f"Tổng thời lượng đang DƯ {delta:.1f}s so với mục tiêu {target_src_sec:.1f}s — hãy gọt bớt các câu thoại lặp/kém quan trọng."
+                    f"The cut exceeds the {target_src_sec:.1f}s target by {delta:.1f}s. Trim repetitive or less important dialogue."
                 )
             else:
                 auto_flags.append(
-                    f"Tổng thời lượng đang THIẾU {abs(delta):.1f}s so với mục tiêu {target_src_sec:.1f}s — hãy giữ thêm các phân cảnh diễn biến/phản ứng đắt giá."
+                    f"The cut is {abs(delta):.1f}s short of the {target_src_sec:.1f}s target. Restore valuable developments or reactions."
                 )
 
         return "\n".join(lines), actual_src, auto_flags
@@ -2264,7 +2280,6 @@ class SmartCondensePlanner:
         shots_all = [s for s in (shot_catalog.get("shots") or []) if isinstance(s, dict)]
         timeline_atoms = build_editorial_timeline_atoms(atoms, shots_all, dur, heatmap=heatmap)
         sheets_dir = str(shot_catalog.get("sheets_dir") or "")
-        gen_title = source_title
         warnings: list[str] = []
 
         shot_cut_pts = sorted(
@@ -2284,21 +2299,35 @@ class SmartCondensePlanner:
             return f"{a['atom_id']} [{_fmt_mmss(a['safe_in'])}-{_fmt_mmss(a['safe_out'])} | {d_a:.1f}s]{hm_tag}{act_tag} {a['text'][:135]}"
 
         sys_director = (
-            "Bạn là Đạo Diễn Dựng Phim Chuyên Nghiệp (AI Video Editor) làm nhiệm vụ cắt gọt thu gọn video gốc.\n"
-            "BẠN TOÀN QUYẾT ĐỊNH số lượng nhát cắt và độ dài từng đoạn dựa 100% vào NỘI DUNG & CẢM XÚC của video "
-            "(KHÔNG bị giới hạn số đoạn tối đa/tối thiểu, KHÔNG bị ép độ dài cố định mỗi đoạn!).\n\n"
-            "5 NGUYÊN TẮC NGHỀ DỰNG PHIM PHỔ QUÁT BẮT BUỘC:\n"
-            "1. ĐỦ MỞ ĐẦU – DIỄN BIẾN – CAO TRÀO – KẾT CỤC TRỌN VẸN: Khán giả chưa từng xem bản gốc phải hiểu 100% nội dung từ lúc đặt vấn đề, các bước ngoặt chính, tới **màn giải quyết / kết quả cuối cùng**. Tuyệt đối KHÔNG dừng cụt ở câu treo lửng lơ!\n"
-            "2. GỌT SẠCH PHẦN THỪA Ở ĐẦU, CUỐI VÀ CẢ Ở GIỮA: Cắt bỏ nhạc OP/ED, giới thiệu tập tiếp theo, thẻ quảng cáo, cảnh chuyển quảng cáo giữa tập (eyecatch), câu nói vấp/lặp ý trong podcast/vlog, và những đoạn đi lại/tán gẫu câu giờ không phục vụ mạch chính.\n"
-            "3. BẢO TOÀN BẰNG CHỨNG TỐI THIỂU CHO ĐỔI TRẠNG THÁI & NHÂN QUẢ (`keep(payoff) => covered(setup)`): "
-            "Không giữ cảnh di chuyển thừa thãi, NHƯNG: (a) nếu qua một khe ngắn mà nhân vật đổi hẳn trạng thái vật lý hoặc tạo pha quyết định (ví dụ tỉnh → ngất/ngủ, ra đòn/ghi điểm, mở vật thể then chốt — kể cả khi chỉ là `[KHOẢNG KHÔNG THOẠI / HÀNH ĐỘNG]` ít chữ), hãy giữ nhịp hành động ngắn đó; "
-            "(b) nếu phần kết/giải thích phía sau nhắc trực tiếp tới một hành động thực địa đã làm trước đó ('khi kiểm tra...', 'nhờ lấy thứ đó...'), hãy giữ cầu nối tối thiểu cho thấy hành động đó đã diễn ra.\n"
-            "4. ƯU TIÊN MẢNG DÀI LIỀN MẠCH (35s–90s/CHƯƠNG) — CẤM NHẢY CÓC VỤN & CẤM RỈA LỖ NHỎ: "
-            "Hãy giữ LIỀN MẠCH trọn vẹn từng phân cảnh hay thành ít chương dài (khoảng 8–15 chương mượt mà cho video 15–45 phút, mỗi chương 35s–90s — hệ thống hậu kỳ sẽ tự chẻ êm `< 20s` không sụt tiếng và không mất khung hình!). "
-            "Khi cần rút gọn thời lượng, hãy mạnh dạn CẮT BỎ NGUYÊN MẢNG cảnh phụ / thao tác lặp / đoạn đệm dài `>= 15–20s`; TUYỆT ĐỐI KHÔNG cắt nhảy cóc 25–30 mẩu ngắn 15–20s rời rạc và KHÔNG khoét lỗ nhỏ 3s–12s ở giữa cùng một cảnh đang cuốn!\n"
-            "5. MỐI NỐI TỰ HIỂU & SẠCH PREVIEW CUỐI TẬP (`Zero Orphan Context & Zero Preview Leak`): Câu đầu mỗi đoạn (`start_atom`) phải rõ chủ ngữ/ngữ cảnh; câu cuối (`end_atom`) phải khép trọn câu. Với Anime/Phim bộ, CẮT DỨT KHOÁT ngay tại câu kết thúc câu chuyện chính (như cảnh hoàng hôn kết tập), TUYỆT ĐỐI KHÔNG lấy đoạn ngoại truyện/nhân vật lạ của phần Giới thiệu tập sau nằm ngay trước câu 'Tập tiếp theo'!\n"
-            "6. CẮT THEO BEAT GIÁ TRỊ MỚI & CHỐNG DỒN CỤC (PHỔ QUÁT MỌI THỂ LOẠI): Mỗi đoạn giữ lại PHẢI đóng góp 1 bước tiến mới (bối cảnh, trở ngại, bước ngoặt, cao trào hoặc kết quả) — CẤM ôm nguyên 70%–85% liên tục của bất kỳ vùng 2–6 phút nào (đặc biệt là đoạn cuối!) chỉ vì lười cắt phần chờ đợi/giải thích lặp/phản ứng trùng ý. Hãy bảo vệ trọn vẹn khoảnh khắc đỉnh cảm xúc nhất, nhưng gọt gọn phần râu ria xung quanh để toàn bộ video cô đặc, hấp dẫn và không bị đánh lỗi tái sử dụng nguyên đoạn!\n"
-            "Chỉ trả về JSON hợp lệ dùng đúng mã `a_XXXX` trong danh sách."
+            "You are a professional video editor condensing an original video. Choose the number and length "
+            "of cuts according to the content and emotional rhythm. There is no fixed segment count or length.\n\n"
+            "Follow these six editing rules:\n"
+            "1. Tell a complete story. A first-time viewer must understand the setup, major turns, climax and "
+            "actual resolution. Never end on an unfinished thought or an unresolved cliffhanger.\n"
+            "2. Remove filler throughout the video. Cut opening and closing music, next-episode previews, ads, "
+            "commercial bumpers, stumbles, repetition, idle chatter and unnecessary walking or waiting.\n"
+            "3. Preserve the minimum evidence for changes of state and causality (keep(payoff) => covered(setup)). "
+            "Keep brief decisive actions even in a NO DIALOGUE / ACTION / TRANSITION interval, such as someone "
+            "falling asleep or fainting, a hit, a goal or opening a key object. If the ending refers to an earlier "
+            "action such as checking a location or retrieving an item, show enough of that action to explain the result.\n"
+            "4. Favor long, continuous chapters of 35–90s, typically 8–15 chapters for a 15–45 minute video. "
+            "Postproduction will split them into blocks shorter than 20s without dropping audio or frames. "
+            "To save time, remove whole side scenes, repeated operations or filler lasting at least 15–20s. "
+            "Avoid 25–30 disconnected snippets of 15–20s and never punch 3–12s holes in a compelling scene.\n"
+            "5. Make every join self-contained. The first line at start_atom needs a clear subject and context. "
+            "The last line at end_atom must complete the sentence. In anime or episodic shows, stop at the end of "
+            "the main story. Exclude preview scenes and unfamiliar characters even if they appear before the "
+            "spoken announcement of the next episode.\n"
+            "6. Each segment must advance the story with context, an obstacle, a turning point, a climax or an outcome. "
+            "Avoid retaining 70–85% of any 2–6 minute stretch continuously, especially near the ending. Preserve the "
+            "emotional peak in full, but trim waiting, redundant explanations and repeated reactions around it.\n"
+            "OPENING REQUIREMENT FOR EVERY VERSION: Choose one original-footage, original-audio hook "
+            "from a later compelling moment. Aim for 5–10 seconds at the output speed. Preserve complete "
+            "utterances, avoid spoilers, ads, credits and next-episode previews. Return it separately as "
+            "opening_hook. The segments array is the chronological body, starting with enough earlier "
+            "context and keeping the actual ending. The hook may recur naturally at its original place.\n"
+            "Write summaries in English. "
+            "Return only valid JSON using the exact a_XXXX IDs from the timeline."
         )
 
         strat, variant_prompt_block = _build_condense_variant_prompt_block(run_index, variant_history)
@@ -2311,6 +2340,7 @@ class SmartCondensePlanner:
             )
 
         raw_segments: list[dict[str, Any]] = []
+        opening_candidates: list[dict[str, Any]] = []
         tier_choice = "high" if max_quality_ai else "medium"
 
         # PASS 0 — Full-Video Story Breakdown & Edit Blueprint (understand the ENTIRE video first,
@@ -2319,34 +2349,40 @@ class SmartCondensePlanner:
         if len(timeline_atoms) <= 720 and dur >= 150.0:
             timeline_txt_full = "\n".join(_fmt_atom_line(a) for a in timeline_atoms)
             sys_bp = (
-                "Bạn là Tổng Đạo Diễn Biên Tập Phim Ngắn.\n"
-                "TRƯỚC KHI CẮT BẤT KỲ ĐOẠN NÀO, hãy đọc TRỌN VẸN toàn bộ video từ đầu đến cuối (chú ý cả nhãn `🎬×N` báo hiệu cảnh hành động chuyển góc máy dồn dập) để hiểu sâu câu chuyện, "
-                "tự xác định thể loại, tự chọn kiểu mở đầu hợp nhất (`opening_style`: `'flash_forward'` nếu nhá 1 cảnh sốc 6–12s ở giữa/cuối lên đầu sẽ cuốn mà KHÔNG làm lộ kết cục, hoặc `'cold_open'` nếu cần giấu cú lật thì vào thẳng diễn biến chính hấp dẫn nhất, bỏ phần chào hỏi đầu video), "
-                "tự chia video thành 3–6 Hồi/Chặng câu chuyện TỰ NHIÊN theo đúng diễn biến thật (KHÔNG chia cứng cơ học!), và lên Ý TƯỞNG DỰNG sao cho:\n"
-                "1. Người xem chưa xem bản gốc vẫn HIỂU 100% mạch nhân–quả và THẨM TRỌN cảm xúc (đặc biệt ở các đỉnh cảm xúc/cao trào).\n"
-                "2. Phân bổ ngân sách thời lượng (`keep_budget_sec`) hợp lý giữa các Hồi theo giá trị nội dung — "
-                "KHÔNG bỏ rỗng phần đầu/giữa rồi bê nguyên xi cả Hồi cuối, mà gọt sạch phần chuẩn bị, chờ đợi, giải thích lặp & phản ứng trùng ý trong TỪNG Hồi.\n"
-                "Chỉ trả về JSON hợp lệ."
+                "You are the lead editor planning a short cut of a longer video. Before selecting any cuts, "
+                "read the entire timeline. The 🎬×N label marks rapid camera changes that may indicate action. "
+                "Identify the genre and choose one flash_forward opening_hook, a gripping 5–10s glimpse at "
+                "the output speed from a later scene that avoids spoilers and preserves complete utterances. "
+                "Then return to the earlier context. Divide the video into 3–6 natural acts "
+                "based on the events, avoiding arbitrary time divisions.\n"
+                "1. Make cause and effect clear to a first-time viewer and preserve the full emotional impact "
+                "of the key moments, especially the climax.\n"
+                "2. Allocate keep_budget_sec across acts by story value. Cover the beginning and middle and avoid "
+                "keeping the entire final act. Trim preparation, waiting, repeated explanations and redundant "
+                "reactions in each act.\n"
+                "Write the editorial plan in English. Return only valid JSON."
             )
             usr_bp = (
-                f"TIÊU ĐỀ GỐC: {source_title}\n"
-                f"ĐỘ DÀI GỐC: {_fmt_mmss(dur)} ({dur:.0f}s) | NGÂN SÁCH NGUỒN CẦN GIỮ TỔNG: **{target_src_sec:.0f}s** ({pct:.0f}%)\n"
+                f"SOURCE TITLE: {source_title}\n"
+                f"SOURCE DURATION: {_fmt_mmss(dur)} ({dur:.0f}s) | TOTAL SOURCE TIME TO KEEP: {target_src_sec:.0f}s "
+                f"(target output {pct:.0f}% of original duration) | OUTPUT SPEED: {spd:.2f}x\n"
                 f"{variant_prompt_block}\n"
-                f"TOÀN BỘ TIMELINE VIDEO ({len(timeline_atoms)} đơn vị):\n{timeline_txt_full}\n\n"
-                "Hãy trả về JSON Dàn Ý Dựng:\n"
+                f"FULL VIDEO TIMELINE ({len(timeline_atoms)} atoms):\n{timeline_txt_full}\n\n"
+                "Return an editing plan in this JSON format:\n"
                 "{\n"
-                '  "video_genre": "Thể loại video",\n'
-                '  "opening_style": "flash_forward | cold_open",\n'
-                '  "core_story": "1-2 câu tóm tắt cốt lõi câu chuyện & đỉnh cảm xúc chính",\n'
-                '  "editorial_concept": "Ý tưởng dựng tổng thể (mở bằng gì, dẫn thế nào để cuốn & dễ hiểu)",\n'
+                '  "video_genre": "Video genre",\n'
+                '  "opening_style": "flash_forward",\n'
+                '  "opening_hook": {"start_atom": "a_...", "end_atom": "a_...", "summary": "Brief intriguing moment"},\n'
+                '  "core_story": "One or two sentences on the central story and emotional peak",\n'
+                '  "editorial_concept": "How to open and develop the story to engage viewers and keep it clear",\n'
                 '  "story_acts": [\n'
                 '    {\n'
-                '      "act_name": "Tên Hồi tự nhiên",\n'
+                '      "act_name": "A title reflecting this stage of the story",\n'
                 '      "from_atom": "a_0001",\n'
                 '      "to_atom": "a_0045",\n'
                 '      "keep_budget_sec": 65,\n'
-                '      "must_keep_beats": "Các tình tiết/câu thoại linh hồn bắt buộc giữ",\n'
-                '      "cut_targets": "Các đoạn dài dòng/chờ đợi/nói lặp phải gọt bỏ trong Hồi này"\n'
+                '      "must_keep_beats": "Essential events and lines to preserve",\n'
+                '      "cut_targets": "Slow stretches, waiting and repetition to trim from this act"\n'
                 "    }\n"
                 "  ]\n"
                 "}"
@@ -2359,6 +2395,8 @@ class SmartCondensePlanner:
                     sheets_dir=(sheets_dir if not has_speech else ""),
                     prefer_tier=("medium" if max_quality_ai else "low"),
                 )
+                if isinstance(bp_res, dict) and isinstance(bp_res.get('opening_hook'), dict):
+                    opening_candidates.append(bp_res['opening_hook'])
                 if isinstance(bp_res, dict) and isinstance(bp_res.get("story_acts"), list) and bp_res["story_acts"]:
                     atomic_write_json(job_path / "edit_blueprint.json", bp_res)
                     acts_summary = " → ".join(
@@ -2373,7 +2411,7 @@ class SmartCondensePlanner:
                         acts_summary[:220],
                     )
                     blueprint_block = (
-                        "\n🧭 DÀN Ý DỰNG ĐÃ PHÂN TÍCH TRỌN VẸN VIDEO (BẮT BUỘC CẮT BÁM SÁT TỪNG HỒI & NGÂN SÁCH DƯỚI ĐÂY):\n"
+                        "\nFULL-VIDEO EDITING PLAN (follow the acts and time budgets below):\n"
                         + json.dumps(bp_res, ensure_ascii=False)
                         + "\n"
                     )
@@ -2385,24 +2423,25 @@ class SmartCondensePlanner:
         if len(timeline_atoms) <= 720:
             timeline_txt = "\n".join(_fmt_atom_line(a) for a in timeline_atoms)
             usr_p1 = (
-                f"TIÊU ĐỀ VIDEO GỐC: {source_title}\n"
-                f"TỔNG ĐỘ DÀI GỐC: {dur:.1f}s ({_fmt_mmss(dur)}) | TỐC ĐỘ XUẤT: {spd:.2f}x | MỤC TIÊU RÚT GỌN CÒN: {pct:.0f}%\n"
-                f"🎯 TỔNG THỜI LƯỢNG NGUỒN CẦN GIỮ LẠI (`sum(end - start)`): **{target_src_sec:.1f} giây** (~{_fmt_mmss(target_src_sec)} nguồn → xuất ra ~{_fmt_mmss(desired_out_sec)} thành phẩm).\n"
+                f"SOURCE TITLE: {source_title}\n"
+                f"SOURCE DURATION: {dur:.1f}s ({_fmt_mmss(dur)}) | OUTPUT SPEED: {spd:.2f}x | TARGET OUTPUT: {pct:.0f}%\n"
+                f"TOTAL SOURCE TIME TO KEEP (sum of end minus start): {target_src_sec:.1f}s "
+                f"(~{_fmt_mmss(target_src_sec)} source → ~{_fmt_mmss(desired_out_sec)} output).\n"
                 f"{variant_prompt_block}{blueprint_block}\n"
-                f"TOÀN BỘ TIMELINE TỪ ĐẦU ĐẾN CUỐI VIDEO ({len(timeline_atoms)} đơn vị `a_0001..{timeline_atoms[-1]['atom_id']}`):\n"
+                f"FULL TIMELINE ({len(timeline_atoms)} atoms, a_0001..{timeline_atoms[-1]['atom_id']}):\n"
                 f"{timeline_txt}\n\n"
-                "Hãy chọn danh sách các đoạn giữ lại (`segments`) sao cho tổng thời lượng nguồn giữ lại xấp xỉ "
-                f"**{target_src_sec:.1f}s** (±8%), giữ liền khối các cảnh đinh (chỉ bỏ nguyên mảng cảnh phụ >= 12s, cấm rỉa vụn câu lẻ 3-6s!), gọt sạch phần rườm rà/OP/ED/preview, và BẮT BUỘC giữ trọn màn kết án/giải quyết cuối cùng!\n"
-                + (
-                    "⚡ LƯU Ý FLASH-FORWARD BẮT BUỘC: Đoạn đầu tiên `segments[0]` PHẢI có `\"role\": \"hook_flash\"` (dài ~7–13s, nhặt 1 khoảnh khắc kịch tính/cao trào nhất ở giữa hoặc gần cuối video nhưng không lộ kết cục), sau đó từ `segments[1]` trở đi mới chạy theo thứ tự thời gian từ đầu!\n"
-                    if strat.get("key") == "flash_forward_hook"
-                    else ""
-                )
-                + "TRẢ VỀ JSON:\n"
+                f"Choose segments totaling {target_src_sec:.1f}s of source time (±8%). Keep key scenes intact. "
+                "Remove whole side scenes of at least 12s. Avoid isolated 3–6s cuts. Remove filler, opening and "
+                "ending music and previews. Always preserve the complete final verdict or resolution.\n"
+                + "MANDATORY FLASH-FORWARD: Return exactly one opening_hook from a later scene, "
+                "5–10s at output speed, with complete original speech and no final spoiler. "
+                "Return the body in segments in chronological order, beginning earlier than the hook. "
+                "For a visual-only span, exact start/end source seconds are allowed for the hook.\n"
+                + "RETURN JSON:\n"
                 "{\n"
-                '  "condensed_title": "Tiêu đề hấp dẫn cho bản rút gọn",\n'
+                '  "opening_hook": {"start_atom": "a_...", "end_atom": "a_...", "summary": "Brief intriguing moment"},\n'
                 '  "segments": [\n'
-                '    {"start_atom": "a_0005", "end_atom": "a_0018", "role": "hook_flash | setup | core_scene | climax_scene | resolution", "summary": "Tóm tắt ngắn ý chính đoạn này"}\n'
+                '    {"start_atom": "a_0005", "end_atom": "a_0018", "role": "hook_flash | setup | core_scene | climax_scene | resolution", "summary": "Brief summary of the main event"}\n'
                 "  ]\n"
                 "}"
             )
@@ -2415,8 +2454,8 @@ class SmartCondensePlanner:
                     prefer_tier=tier_choice,
                 )
                 if isinstance(res1, dict):
-                    if str(res1.get("condensed_title") or "").strip():
-                        gen_title = str(res1["condensed_title"]).strip()
+                    if isinstance(res1.get('opening_hook'), dict):
+                        opening_candidates.insert(0, res1['opening_hook'])
                     raw_segments = [x for x in (res1.get("segments") or []) if isinstance(x, dict)]
             except Exception as exc:
                 logger.warning("⚠️ AI Cut Director Pass 1 lỗi (%s), chuyển sang chia cảnh dự phòng.", exc)
@@ -2432,10 +2471,12 @@ class SmartCondensePlanner:
                 sub_dur = sub_atoms[-1]["safe_out"] - sub_atoms[0]["safe_in"]
                 sub_target = target_src_sec * (sub_dur / dur)
                 usr_chunk = (
-                    f"TIÊU ĐỀ GỐC: {source_title} (Hồi {w_num}: {sub_atoms[0]['atom_id']}..{sub_atoms[-1]['atom_id']})\n"
-                    f"NGÂN SÁCH GIỮ CHO VÙNG NÀY: ~{sub_target:.1f}s / {sub_dur:.1f}s\n\n"
+                    f"SOURCE TITLE: {source_title} (Act {w_num}: {sub_atoms[0]['atom_id']}..{sub_atoms[-1]['atom_id']})\n"
+                    f"SOURCE TIME TO KEEP IN THIS SECTION: ~{sub_target:.1f}s / {sub_dur:.1f}s\n\n"
+                    f"OUTPUT SPEED: {spd:.2f}x. Nominate one 5–10s opening_hook from this section, "
+                    "with complete utterances and no final spoiler. Keep segments chronological.\n"
                     + "\n".join(_fmt_atom_line(a) for a in sub_atoms)
-                    + '\n\nTRẢ VỀ JSON: {"condensed_title": "...", "segments": [{"start_atom": "...", "end_atom": "...", "role": "core_scene", "summary": "..."}]}'
+                    + '\n\nRETURN JSON: {"opening_hook": {"start_atom": "...", "end_atom": "...", "summary": "...", "score": 8}, "segments": [{"start_atom": "...", "end_atom": "...", "role": "core_scene", "summary": "..."}]}'
                 )
                 try:
                     rc = self.llm.ask_json(
@@ -2446,8 +2487,8 @@ class SmartCondensePlanner:
                         prefer_tier=tier_choice,
                     )
                     if isinstance(rc, dict):
-                        if w_num == 1 and str(rc.get("condensed_title") or "").strip():
-                            gen_title = str(rc["condensed_title"]).strip()
+                        if isinstance(rc.get('opening_hook'), dict):
+                            opening_candidates.append(rc['opening_hook'])
                         raw_segments.extend([x for x in (rc.get("segments") or []) if isinstance(x, dict)])
                 except Exception as exc:
                     logger.warning("⚠️ AI Cut Director Hồi %d lỗi (%s).", w_num, exc)
@@ -2478,6 +2519,25 @@ class SmartCondensePlanner:
             return [], seg_items
 
         flash_hook_resolved, body_raw_segments = _extract_leading_flash_hook(raw_segments)
+        from review_engine.condense_hook import choose_opening_hook
+
+        # Hook candidates are handled separately from the chronological body.
+        # Sorting and merging the body must never move or swallow the opener.
+        resolved_candidates = list(flash_hook_resolved)
+        for candidate in opening_candidates:
+            if candidate.get('start_atom') or candidate.get('from_atom'):
+                resolved_candidates.extend(resolve_ai_atom_segments([candidate], timeline_atoms, dur))
+                continue
+            try:
+                start = float(candidate.get('hook_start', candidate.get('start')))
+                end = float(candidate.get('hook_end', candidate.get('end')))
+            except (TypeError, ValueError):
+                continue
+            resolved_candidates.append(dict(src_start=start, src_end=end,
+                                            summary=candidate.get('summary', '')))
+        blocked_hook_atoms = {a['index'] for a in timeline_atoms
+                              if _NEXT_EP_PREVIEW_RE.search(str(a.get('text') or ''))
+                              or _YOUTUBE_SIGNOFF_OUTRO_RE.search(str(a.get('text') or ''))}
 
         resolved = resolve_ai_atom_segments(
             body_raw_segments,
@@ -2485,17 +2545,25 @@ class SmartCondensePlanner:
             dur,
             target_src_budget=max(5.0, target_src_sec - sum(x["src_end"] - x["src_start"] for x in flash_hook_resolved)),
         )
-        if flash_hook_resolved:
-            resolved = flash_hook_resolved + resolved
+        # Treat any additional hook labels as ordinary body scenes. There is
+        # exactly one opening, even if an AI returns several hook candidates.
+        for segment in resolved:
+            if segment['role'] == 'hook_flash':
+                segment['role'] = 'core_scene'
+        hook, hook_fallback = choose_opening_hook(resolved_candidates, resolved, timeline_atoms, dur, spd,
+                                                   shots_all, blocked_hook_atoms)
+        flash_hook_resolved = [hook] if hook else []
+        resolved = flash_hook_resolved + resolved
 
         # Pre-Critic Cleanup (DO NOT split <=20s yet so Critic sees clean narrative chapters without 18s sub-chunks!)
         if resolved:
-            resolved = trim_tail_episode_preview(
-                resolved,
+            body = trim_tail_episode_preview(
+                [s for s in resolved if s.get('role') != 'hook_flash'],
                 timeline_atoms,
                 duration_sec=dur,
                 shot_catalog=shot_catalog,
             )
+            resolved = flash_hook_resolved + body
 
         # Pass 2: Always-on AI Editorial Critic & Refiner (audits the ACTUAL <=20s cut timeline!)
         if resolved:
@@ -2509,24 +2577,33 @@ class SmartCondensePlanner:
                     break
 
                 sys_critic = (
-                    "Bạn là Tổng Biên Tập Kiểm Định Bản Dựng (Senior Story & Continuity Critic).\n"
-                    "Hãy đọc HỒ SƠ KIỂM ĐỊNH BẢN CẮT NHÁP và tự sửa lại danh sách `segments` (`start_atom` → `end_atom`) nếu phát hiện BẤT KỲ lỗi nào sau đây:\n"
-                    "1. THIẾU KẾT CỤC CUỐI VIDEO: Kiểm tra kỹ `[ĐOẠN ĐUÔI CUỐI VIDEO ĐANG BỊ BỎ]` — nếu màn giải quyết xung đột, vạch trần thủ đoạn, bắt thủ phạm hoặc kết quả thực sự đang bị bỏ sót thì BẮT BUỘC giữ lại (nhưng TUYỆT ĐỐI KHÔNG lấy nhạc Ending, credit hay preview tập sau!).\n"
-                    "2. ĐỨT NHÂN QUẢ (`keep(payoff) => covered(setup)`) HOẶC NHẢY TRẠNG THÁI Ở CÁC KHE CẮT `>= 5.0s`: "
-                    "Đọc mục `CÁC KHOẢNG ĐANG BỊ CẮT BỎ (>= 5.0s)` đối chiếu với các đoạn giữ phía sau: "
-                    "(a) Nếu qua một khe cắt mà nhân vật bỗng đổi trạng thái đột ngột (ví dụ đang tỉnh táo bỗng đã gục ngủ/ngất, hoặc bỗng xuất hiện kết quả pha bóng/đòn đánh mà mất pha ra đòn ngắn ở giữa), hãy khôi phục atom hành động nối đó; "
-                    "(b) Nếu ở phần giải thích cuối video nhân vật nhắc tới một việc đã làm trước đó ('khi kiểm tra...', 'lúc ra ngoài xem...'), hãy khôi phục cầu nối ngắn nhất chứng minh việc đó đã diễn ra (NHƯNG KHÔNG khôi phục câu nói vấp, lặp ý hay cảnh đi lại vô nghĩa!).\n"
-                    "3. HẪNG NGỮ CẢNH / DÍNH TỪ MỞ CÂU Ở MỐI NỐI: Kiểm tra từng đoạn `#1..#K` xem `Mở đoạn` có bắt đầu bằng câu đáp lửng/đại từ mồ côi không, hoặc `Kết đoạn` có bị thừa từ mở lời câu sau ('Ơ,', 'À,') không.\n"
-                    "4. GIỮ LIỀN KHỐI CẢNH ĐINH & SẠCH PREVIEW TẬP SAU: Hàn liền mọi khe cắt vụn `< 7.5s` nếu câu bị bỏ là câu dẫn/phản ứng cảm xúc (chỉ cắt bỏ nguyên mảng cảnh phụ/dài dòng `>= 12s`). Nếu đoạn đầu tiên đang là `hook_flash` (Flash-Forward mở màn), BẮT BUỘC giữ nguyên nó ở vị trí đầu tiên `segments[0]`. Kiểm tra đoạn cuối cùng để gọt sạch mọi cảnh ngoại truyện Giới thiệu tập sau!\n"
-                    "5. CÂN BẰNG THỜI LƯỢNG: Giữ tổng thời lượng về sát `target_src_sec` (±10%) bằng cách gọt thoại lặp/bảng liệt kê phụ trước tiên — KHÔNG BAO GIỜ cắt đứt chuỗi cao trào quyết định hoặc đoạn kết để ép giây!\n"
-                    'Nếu bản dựng đã hoàn hảo cả 5 tiêu chí trên và lệch thời lượng <= 10%, trả về `{"approved": true, "segments": []}`. Ngược lại trả về `{"approved": false, "notes": "tóm tắt chỗ vừa tinh chỉnh", "segments": [{"start_atom": "a_...", "end_atom": "a_...", "role": "...", "summary": "..."}]}` đầy đủ từ đầu đến cuối!'
+                    "You are a senior story and continuity editor. Review the rough cut and revise the segments "
+                    "(start_atom through end_atom) if you find any of these problems:\n"
+                    "1. Missing resolution. Check OMITTED END OF VIDEO for the real outcome, conflict resolution, "
+                    "revelation or arrest. Restore the ending if missing. Exclude ending music, credits and previews.\n"
+                    "2. Missing causes or abrupt state changes (keep(payoff) => covered(setup)). Compare OMITTED GAPS "
+                    "(>= 5.0s) with later scenes. Restore brief actions that explain changes such as a character "
+                    "falling asleep or fainting, a goal being scored or a blow landing. When the ending refers to an "
+                    "earlier action such as an inspection, restore the shortest evidence of it. Leave out stumbles, "
+                    "repetitions and aimless walking.\n"
+                    "3. Unclear joins. Check each Opening for an incomplete reply or a pronoun without context. "
+                    "Check each Ending for stray words from the next sentence, such as 'Oh' or 'Well'.\n"
+                    "4. Fragmentation or preview footage. Close gaps shorter than 7.5s if they remove a lead-in or "
+                    "an emotional reaction. Trim whole side scenes or slow passages of at least 12s. If the first "
+                    "segment has role hook_flash, preserve it at segments[0]. Remove all next-episode preview material.\n"
+                    "5. Duration. Stay within ±10% of target_src_sec. Trim repeated dialogue and secondary lists first. "
+                    "Never break up a decisive climax or the ending to meet the time target.\n"
+                    'If all five checks pass and duration error is at most 10%, return {"approved": true, "segments": []}. '
+                    'Otherwise return the complete revised sequence from start to finish, with notes and summaries in '
+                    'English: {"approved": false, "notes": "Brief description of changes", "segments": [{"start_atom": '
+                    '"a_...", "end_atom": "a_...", "role": "...", "summary": "..."}]}'
                 )
-                flags_blob = ("\nCẢNH BÁO TỰ ĐỘNG CẦN XỬ LÝ NGAY:\n- " + "\n- ".join(auto_flags)) if auto_flags else ""
+                flags_blob = ("\nAUTOMATIC WARNINGS TO ADDRESS:\n- " + "\n- ".join(auto_flags)) if auto_flags else ""
                 timeline_compact = "\n".join(_fmt_atom_line(a) for a in timeline_atoms) if len(timeline_atoms) <= 720 else ""
                 usr_critic = (
                     f"{dossier_txt}\n{flags_blob}\n\n"
-                    + (f"BẢNG TRA CỨU TOÀN BỘ MÃ ATOM (`a_0001..{timeline_atoms[-1]['atom_id']}`):\n{timeline_compact}\n\n" if timeline_compact else "")
-                    + "TRẢ VỀ JSON HỢP LỆ DUY NHẤT (`approved` + `segments` đầy đủ nếu cần chỉnh sửa):"
+                    + (f"FULL ATOM INDEX (a_0001..{timeline_atoms[-1]['atom_id']}):\n{timeline_compact}\n\n" if timeline_compact else "")
+                    + "Return only valid JSON with approved and the full segments list if revisions are needed."
                 )
                 try:
                     crit_res = self.llm.ask_json(
@@ -2542,7 +2619,7 @@ class SmartCondensePlanner:
                         rev_list = [x for x in (crit_res.get("segments") or []) if isinstance(x, dict)]
                         if rev_list:
                             crit_fh, crit_body = _extract_leading_flash_hook(rev_list)
-                            active_fh = crit_fh or flash_hook_resolved
+                            active_fh = flash_hook_resolved or crit_fh
                             cand_resolved = resolve_ai_atom_segments(
                                 crit_body,
                                 timeline_atoms,
@@ -2550,6 +2627,9 @@ class SmartCondensePlanner:
                                 target_src_budget=max(5.0, target_src_sec - sum(x["src_end"] - x["src_start"] for x in active_fh)),
                             )
                             if cand_resolved:
+                                for segment in cand_resolved:
+                                    if segment['role'] == 'hook_flash':
+                                        segment['role'] = 'core_scene'
                                 flash_hook_resolved = active_fh
                                 resolved = (active_fh + cand_resolved) if active_fh else cand_resolved
                                 note_s = str(crit_res.get("notes") or "").strip()
@@ -2567,14 +2647,14 @@ class SmartCondensePlanner:
                     break
 
         if resolved:
-            resolved = trim_tail_episode_preview(
-                resolved,
+            body = trim_tail_episode_preview(
+                [s for s in resolved if s.get('role') != 'hook_flash'],
                 timeline_atoms,
                 duration_sec=dur,
                 shot_catalog=shot_catalog,
             )
-            resolved = enforce_anti_strike_breathing_gaps(
-                resolved,
+            body = enforce_anti_strike_breathing_gaps(
+                body,
                 timeline_atoms,
                 duration_sec=dur,
                 shot_catalog=shot_catalog,
@@ -2585,14 +2665,15 @@ class SmartCondensePlanner:
                 min_subblock_src_sec=11.0,
                 run_index=run_index,
             )
-            resolved = apply_safe_final_tail_pad(
-                resolved,
+            body = apply_safe_final_tail_pad(
+                body,
                 timeline_atoms,
                 duration_sec=dur,
                 final_speed=spd,
                 target_out_tail_sec=0.45,
                 target_src_budget=target_src_sec,
             )
+            resolved = flash_hook_resolved + body if body else []
 
         # Emergency fallback only if LLM completely failed to return any valid segment
         if not resolved:
@@ -2604,9 +2685,21 @@ class SmartCondensePlanner:
                 "src_start": s0,
                 "src_end": e0,
                 "role": "core_scene",
-                "summary": "Nội dung thu gọn dự phòng",
+                "summary": "Fallback condensed segment",
             }]
             warnings.append("AI không trả về phân đoạn hợp lệ; đã dùng đoạn liên tục dự phòng.")
+
+        body = [s for s in resolved if s.get('role') != 'hook_flash']
+        hook, used_fallback = choose_opening_hook(flash_hook_resolved + resolved_candidates, body,
+                                                 timeline_atoms, dur, spd, shots_all, blocked_hook_atoms)
+        resolved = ([hook] if hook else []) + body
+        if hook:
+            logger.info('🔥 [Thu Gọn Gốc] Hook mở đầu %.2fs–%.2fs nguồn (%.1fs phát), sau đó trở về timeline.',
+                        hook['src_start'], hook['src_end'], (hook['src_end'] - hook['src_start']) / spd)
+            if hook_fallback or used_fallback:
+                warnings.append('AI chưa chọn hook hợp lệ; đã dùng đoạn trọn câu trong cảnh thân bài được AI giữ lại.')
+        else:
+            warnings.append('Không có đoạn hook đủ dài với ranh giới lời nói an toàn; giữ phần thu gọn gốc.')
 
         blocks: list[SelectedBlock] = []
         cursor_out = 0.0
@@ -2653,7 +2746,7 @@ class SmartCondensePlanner:
             min_block_sec=round(min((b.src_duration_sec for b in blocks), default=0.0), 2),
             blocks=blocks,
             warnings=warnings,
-            title=gen_title,
+            title=source_title,
         )
         atomic_write_json(job_path / "condense_plan.json", plan.to_dict())
         return plan
@@ -2681,33 +2774,34 @@ class SmartCondensePlanner:
             cues_i = cues_by_source.get(idx) or []
             sample_txt = " ".join(c["text"] for c in cues_i[:12])[:180]
             meta_lines.append(
-                f"- V{idx} (dài {d_i:.1f}s): title='{md['title'][:70]}'"
-                + (f" | thoại='{sample_txt}'" if sample_txt else "")
+                f"- V{idx} (duration {d_i:.1f}s): title='{md['title'][:70]}'"
+                + (f" | dialogue='{sample_txt}'" if sample_txt else "")
             )
 
         sys_p = (
-            "Bạn là Đạo Diễn Tuyển Tập Video Gốc (Multi-Clip Smart Condenser — GIỮ NGUYÊN TIẾNG GỐC, CÓ HOOK MỞ ĐẦU!).\n"
-            "1. **ĐOẠN HOOK MỞ ĐẦU (`opening_hook` — BẮT BUỘC):** Chọn ĐÚNG 1 khoảnh khắc sốc / kịch tính / gây tò mò nhất (dài **4.0–7.0 giây**) "
-            "từ **`V1`** (ưu tiên đoạn cao trào giữa–cuối của `V1`, tránh trùng đúng 3 giây đầu tiên của `V1`) để đẩy lên làm **Hook Flash-Forward ngay giây `00:00`** khóa chân người xem & khác hẳn các tool ghép xuôi thông thường!\n"
-            "2. **TUYỂN TẬP CHÍNH (`picks`):** Với MỖI video `V1..Vn`, chọn **ĐÚNG 1 ĐOẠN LIỀN MẠCH DUY NHẤT (`best_start` → `best_end`)** chứa trọn phần hấp dẫn nhất + phản ứng/kết quả (cắt bỏ đoạn chờ/chào hỏi/quảng cáo rườm rà ở đầu/cuối, ưu tiên gọn sắc ≤ 18s/clip nếu clip dài), và chấm `score` (1–10).\n"
-            "Chỉ trả về JSON hợp lệ."
+            "You edit a compilation from multiple videos while preserving the original audio.\n"
+            "1. Choose exactly one opening_hook from V1 only. It must last 4.0–7.0 seconds. Use a dramatic, "
+            "surprising or intriguing moment, preferably a climax from the middle or near the end of V1. "
+            "Avoid repeating the first three seconds of V1. Place this flash-forward at 00:00.\n"
+            "2. For picks, choose exactly one continuous span (best_start through best_end) per video V1..Vn. "
+            "Keep the highlight and its reaction or outcome together. Trim waiting, greetings and ads at the edges. "
+            "For long clips, aim for at most 18s per pick. Give each pick a score from 1 to 10.\n"
+            "Write summaries in English. Return only valid JSON."
         )
         usr_p = (
-            f"DANH SÁCH {n_src} VIDEO NGUỒN (Tổng {total_dur:.1f}s | Tỷ lệ giữ mong muốn: {keep_percent:.0f}%):\n"
+            f"SOURCE VIDEOS: {n_src} (total {total_dur:.1f}s | desired retention: {keep_percent:.0f}%):\n"
             + "\n".join(meta_lines)
-            + "\n\nTRẢ VỀ JSON:\n"
+            + "\n\nRETURN JSON:\n"
             "{\n"
-            '  "condensed_title": "Tiêu đề hấp dẫn cho bản tổng hợp",\n'
-            '  "opening_hook": {"video": "V1", "hook_start": 10.0, "hook_end": 15.0, "summary": "Khoảnh khắc sốc mở đầu 4-7s"},\n'
+            '  "opening_hook": {"video": "V1", "hook_start": 10.0, "hook_end": 15.0, "summary": "Striking 4–7s opening moment"},\n'
             '  "picks": [\n'
-            '    {"video": "V1", "best_start": 0.0, "best_end": 18.0, "protected_start": 2.0, "protected_end": 17.0, "score": 9.0, "summary": "Khoảnh khắc đắt nhất V1"}\n'
+            '    {"video": "V1", "best_start": 0.0, "best_end": 18.0, "protected_start": 2.0, "protected_end": 17.0, "score": 9.0, "summary": "V1 highlight"}\n'
             "  ]\n"
             "}"
         )
 
         picks_by_vk: dict[str, dict[str, Any]] = {}
         ai_opening_hook: dict[str, Any] = {}
-        gen_title = kept_items[0]["media"]["title"]
         try:
             res = self.llm.ask_json(
                 sys_p,
@@ -2717,8 +2811,6 @@ class SmartCondensePlanner:
                 prefer_tier=("high" if max_quality_ai else "medium"),
             )
             if isinstance(res, dict):
-                if str(res.get("condensed_title") or "").strip():
-                    gen_title = str(res["condensed_title"]).strip()
                 if isinstance(res.get("opening_hook"), dict):
                     ai_opening_hook = res["opening_hook"]
                 for p in res.get("picks") or []:
@@ -2791,7 +2883,7 @@ class SmartCondensePlanner:
             final_speed=final_speed,
             is_multi_source=True,
             source_count=n_src,
-            title=gen_title,
+            title=kept_items[0]["media"]["title"],
             mode_label="multi_condense",
         )
 
@@ -2822,21 +2914,29 @@ class SmartCondensePlanner:
                 # Avoid exact duplicate with the very start of block 0 if from same video
                 b0 = plan.blocks[0]
                 if not (b0.source_index == hook_idx and abs(b0.src_start - hs) < 2.0):
+                    hs, he = round(hs, 3), round(he, 3)
+                    hook_out_sec = round((he - hs) / plan.final_speed, 3)
                     hook_blk = SelectedBlock(
-                        block_index=0,
+                        block_index=1,
                         source_index=hook_idx,
                         source_id=f"V{hook_idx}",
                         source_video=str(hk_md["source_video"]),
-                        src_start=round(hs, 3),
-                        src_end=round(he, 3),
+                        src_start=hs,
+                        src_end=he,
+                        out_start=0.0,
+                        out_end=hook_out_sec,
+                        speed=plan.final_speed,
                         role="hook_flash",
-                        summary=str(ai_opening_hook.get("summary") or f"Hook mở đầu từ V{hook_idx}"),
+                        summary=str(ai_opening_hook.get("summary") or f"Opening hook from V{hook_idx}"),
                     )
-                    plan.blocks.insert(0, hook_blk)
-                    for b_i, blk in enumerate(plan.blocks, start=1):
+                    for b_i, blk in enumerate(plan.blocks, start=2):
                         blk.block_index = b_i
-                    plan.kept_src_sec = round(sum(max(0.0, b.src_end - b.src_start) for b in plan.blocks), 3)
-                    plan.est_out_sec = round(plan.kept_src_sec / max(0.5, float(final_speed or 1.0)), 3)
+                        blk.out_start = round(blk.out_start + hook_out_sec, 3)
+                        blk.out_end = round(blk.out_end + hook_out_sec, 3)
+                    plan.blocks.insert(0, hook_blk)
+                    plan.actual_src_dur_sec = round(plan.actual_src_dur_sec + hook_blk.src_duration_sec, 3)
+                    plan.est_output_dur_sec = plan.blocks[-1].out_end
+                    plan.max_segments_ceiling += 1
                     logger.info(
                         "🔥 [Multi-Condense Hook] Đã chèn đoạn Hook Flash-Forward lên 00:00: V%d [%.1fs→%.1fs] (%.1fs)",
                         hook_idx,

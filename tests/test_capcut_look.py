@@ -19,6 +19,65 @@ from data import bkt_db  # noqa: E402
 
 
 class TestCapCutFraming(unittest.TestCase):
+    def test_imported_background_survives_original_removal(self):
+        from unittest.mock import patch
+        from core import canvas_library
+        from core.canvas_backgrounds import export_canvas_bg_png
+
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "Ảnh ngoài.jpg"
+            Image.new("RGB", (70, 40), "#223344").save(source)
+            with patch.object(canvas_library, "LIBRARY_DIR", Path(root) / "Thư viện"):
+                key = canvas_library.import_image(source)
+                self.assertEqual(canvas_library.import_image(source), key)
+                self.assertEqual(canvas_library.library_files(), [key])
+                source.unlink()
+                path = export_canvas_bg_png(dict(bg_mode="style", bg_style=key,
+                                                canvas_width=180, canvas_height=320), Path(root) / "Nền.png")
+                with Image.open(path) as image:
+                    self.assertEqual(image.size, (180, 320))
+                with self.assertRaises(ValueError):
+                    canvas_library.load_image("../outside.png", 180, 320)
+
+    def test_imported_frame_renders_alone_and_below_title(self):
+        from unittest.mock import patch
+        from core import canvas_library
+
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "Viền.png"
+            frame = Image.new("RGBA", (400, 700), (0, 0, 0, 0))
+            ImageDraw.Draw(frame).rectangle((0, 0, 399, 200), fill=(200, 0, 0, 255))
+            frame.save(source)
+            with patch.object(canvas_library, "LIBRARY_DIR", Path(root) / "library"):
+                key = canvas_library.import_image(source)
+                cfg = dict(frame_overlay=key, canvas_width=400, canvas_height=700,
+                           show_part_header=False, show_part_badge=False)
+                output = Path(root) / "overlay.png"
+                rnd.render_title_overlay_png("", cfg, output)
+                with Image.open(output) as image:
+                    self.assertEqual(image.getpixel((200, 70)), (200, 0, 0, 255))
+                    self.assertEqual(image.getpixel((200, 500))[3], 0)
+                cfg.update(show_part_header=True, part_header_style="white_pill", part_header_y_pct=12)
+                rnd.render_title_overlay_png("Frame test", cfg, output)
+                with Image.open(output) as image:
+                    colors = image.crop((30, 50, 370, 120)).getcolors(maxcolors=24000)
+                    self.assertTrue(any(color == (255, 255, 255, 255) for _, color in colors))
+
+    def test_zoomed_pattern_aligns_with_export_on_thin_lines(self):
+        import cv2
+        import numpy as np
+        from core.canvas_backgrounds import export_canvas_bg_png, render_style_preview_bgr
+
+        cfg = dict(bg_mode="style", bg_style="art_deco", bg_style_zoom_pct=146,
+                   bg_style_dim_pct=26, canvas_width=1440, canvas_height=1080)
+        with tempfile.TemporaryDirectory() as root:
+            path = export_canvas_bg_png(cfg, Path(root) / "Ảnh nền.png")
+            full = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(full.shape, (1080, 1440, 3))
+        # Rounding the zoom crop at preview size shifts the fan's fine lines.
+        expected = cv2.resize(full, (480, 360), interpolation=cv2.INTER_AREA)
+        np.testing.assert_array_equal(render_style_preview_bgr(cfg, 1440, 1080), expected)
+
     def test_34_uses_independent_xy_scale_like_capcut(self):
         cfg = {
             "aspect_ratio": "3:4",
@@ -60,6 +119,93 @@ class TestCapCutFraming(unittest.TestCase):
         self.assertEqual(fs["video_scale_x_pct"], 116.0)
         self.assertEqual(fs["video_scale_y_pct"], 171.0)
         self.assertEqual(fs["part_layout_mode"], "combined")
+
+
+class TestCapCutBlur(unittest.TestCase):
+    def test_blur_preserves_solid_color_at_all_presets(self):
+        import numpy as np
+        from core.canvas_backgrounds import render_live_blur_bgr
+
+        source = np.full((180, 320, 3), (51, 132, 209), np.uint8)
+        for strength in (4, 12, 26, 44, 68, 80):
+            with self.subTest(strength=strength):
+                result = render_live_blur_bgr(source, 260, 347, strength)
+                self.assertEqual(result.shape, (347, 260, 3))
+                np.testing.assert_array_equal(result, np.broadcast_to(source[0, 0], result.shape))
+
+    def test_blur_strength_scales_with_canvas_size(self):
+        import cv2
+        import numpy as np
+        from core.canvas_backgrounds import blur_sigma, render_live_blur_bgr
+
+        source = np.zeros((180, 320, 3), np.uint8)
+        source[:, 160:] = 255
+        for strength in (12, 26, 44, 68):
+            with self.subTest(strength=strength):
+                small = render_live_blur_bgr(source, 360, 480, strength)
+                large = render_live_blur_bgr(source, 1440, 1920, strength)
+                reduced = cv2.resize(large, (360, 480), interpolation=cv2.INTER_AREA)
+                self.assertLess(np.abs(small.astype(float) - reduced).mean(), 0.4)
+                self.assertAlmostEqual(blur_sigma(strength, 1440, 1920),
+                                       4 * blur_sigma(strength, 360, 480))
+
+    def test_gpu_blur_texture_refreshes_for_frame_strength_and_aspect(self):
+        import numpy as np
+        from unittest.mock import MagicMock, patch
+        from studios.capcut_preview_gpu import PreviewGPURenderer
+
+        fn = MagicMock()
+        fn.glGetError.return_value = 0
+        renderer = PreviewGPURenderer(fn)
+        source = np.full((180, 320, 3), 100, np.uint8)
+        with patch.object(renderer, "_gen_tex", return_value=7):
+            renderer.upload_frame(source)
+            fn.reset_mock()
+            self.assertEqual(renderer.get_live_bg_texture(1440, 1920, 68), (7, 0.75))
+            self.assertEqual(fn.glTexImage2D.call_count, 1)
+            renderer.get_live_bg_texture(1440, 1920, 68)
+            fn.glTexSubImage2D.assert_not_called()
+            renderer.get_live_bg_texture(1440, 1920, 26)
+            self.assertEqual(fn.glTexSubImage2D.call_count, 1)
+            renderer.upload_frame(source + 50)
+            fn.reset_mock()
+            renderer.get_live_bg_texture(1440, 1920, 26)
+            fn.glTexSubImage2D.assert_called_once()
+            uploaded = fn.glTexSubImage2D.call_args.args[-1]
+            self.assertEqual(int(uploaded[0, 0, 0]), 150)
+            renderer.get_live_bg_texture(1920, 1080, 26)
+            fn.glTexImage2D.assert_called_once()
+
+    def test_ffmpeg_blur_matches_preview_at_edges_and_center(self):
+        import shutil
+        import subprocess
+        import numpy as np
+        from core.canvas_backgrounds import blur_ffmpeg_filter, render_live_blur_bgr
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("FFmpeg is unavailable")
+        source = np.zeros((180, 320, 3), np.uint8)
+        source[:90, :160] = (30, 140, 230)
+        source[:90, 160:] = (210, 60, 20)
+        source[90:, :160] = (90, 230, 30)
+        source[90:, 160:] = (240, 190, 150)
+        source[-7:] = (10, 10, 10)
+        for strength in (12, 26, 44, 68):
+            for width, height in ((360, 480), (480, 270), (360, 450)):
+                with self.subTest(strength=strength, size=(width, height)):
+                    process = subprocess.run(
+                        ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                         "-s", "320x180", "-i", "pipe:0", "-vf",
+                         blur_ffmpeg_filter(width, height, strength),
+                         "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
+                        input=source.tobytes(), capture_output=True, timeout=30,
+                        creationflags=rnd.CREATE_NO_WINDOW, check=True,
+                    )
+                    exported = np.frombuffer(process.stdout, np.uint8).reshape(height, width, 3)
+                    preview = render_live_blur_bgr(source, width, height, strength)
+                    error = np.abs(exported.astype(float) - preview.astype(float))
+                    self.assertLess(error.mean(), 1.5)
+                    self.assertLess(np.percentile(error, 99), 5)
 
 
 class TestCapCutTitle(unittest.TestCase):

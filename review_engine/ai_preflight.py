@@ -13,8 +13,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
+
+from core.api_pool import api_choice_groups
 
 logger = logging.getLogger("AIPreflight")
 
@@ -35,7 +37,7 @@ FALLBACK_ORDER: tuple[str, ...] = ("agentrouter", "xingchi", "agy")
 
 DEFAULT_PROBE_TIMEOUT = 40.0
 POOL_TEXT_PROBE_TIMEOUT = 30.0
-POOL_VISION_PROBE_TIMEOUT = 15.0
+POOL_VISION_PROBE_TIMEOUT = 30.0
 _VISION_PROBE_IMAGE = (
     "data:image/png;base64,"
     "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAI0lEQVR4nGM8ISfHQApgIkk1w6gG4gATkergYFQDMYDkUAIATx8BJM/4Cn4AAAAASUVORK5CYII="
@@ -105,6 +107,7 @@ class ProbeResult:
     capabilities: tuple[str, ...] = ()
     checked_at: float = field(default_factory=time.time)
     from_cache: bool = False
+    unverified: tuple[str, ...] = ()
 
     @property
     def icon(self) -> str:
@@ -236,11 +239,12 @@ def resolve_primary_provider(cfg: dict[str, Any] | None = None) -> str:
         cp = str(cfg.get("codex_provider") or "xingchi").strip().lower()
         if "api_pool_records" in cfg or cfg.get("api_pool_selected_id") or cp == "custom":
             selected = str(cfg.get("api_pool_selected_id") or "").strip()
-            if selected:
-                return f"pool:{selected}"
-            registry = _registry(cfg)
-            return next((p for p, row in registry.items() if row.get("provider") == cp),
-                        next(iter(registry), "pool:"))
+            provider = f"pool:{selected}"
+            if not selected:
+                registry = _registry(cfg)
+                provider = next((p for p, row in registry.items() if row.get("provider") == cp),
+                                next(iter(registry), "pool:"))
+            return _selection_order(provider, cfg)[0]
         return "agentrouter" if cp == "agentrouter" else "xingchi"
     return be or "agy"
 
@@ -266,13 +270,31 @@ def route_config_signature(cfg: dict[str, Any] | None = None) -> str:
         str(cfg.get("codex_provider") or "xingchi").strip().lower(),
         "strict" if is_strict_mode(cfg) else "auto",
     ]
-    parts.append(str(cfg.get("api_pool_selected_id") or ""))
     for p in fallback_order_for(resolve_primary_provider(cfg), cfg):
         parts.append(_provider_signature(p, cfg))
     return hashlib.sha1("|".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 
-def fallback_order_for(primary: str, cfg: dict[str, Any] | None = None) -> list[str]:
+def _pool_choices(registry: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    """Resolve every saved ID, including old Sol picks, to its ordered physical models."""
+    choices = {}
+    for group in api_choice_groups(list(registry.values())):
+        models = {}
+        for row in group:
+            models.setdefault(row["model"], f"pool:{row['id']}")
+        candidates = list(models.values())
+        for row in group:
+            choices[f"pool:{row['id']}"] = candidates
+    return choices
+
+
+def _selection_order(provider: str, cfg: dict[str, Any]) -> list[str]:
+    if not provider.startswith("pool:"):
+        return [provider]
+    return _pool_choices(_registry(cfg)).get(provider, [provider])
+
+
+def _route_groups(primary: str, cfg: dict[str, Any] | None) -> list[list[str]]:
     if cfg is not None and ("api_pool_records" in cfg or primary.startswith("pool:")):
         # The Sheet snapshot is authoritative. Never resurrect disabled rows from
         # legacy config fields, even if the last enabled record was removed.
@@ -286,12 +308,24 @@ def fallback_order_for(primary: str, cfg: dict[str, Any] | None = None) -> list[
             same_site = [p for p, row in registry.items() if urlsplit(row["url"]).netloc.lower() == host]
             order.extend(p for p in same_site if registry[p]["api"] == preferred["api"])
             order.extend(same_site)
-        return list(dict.fromkeys([*order, *registry, "agy"]))
+        choices = _pool_choices(registry)
+        groups = []
+        seen = set()
+        for provider in [*order, *registry, "agy"]:
+            group = choices.get(provider, [provider])
+            if group[0] not in seen:
+                groups.append(group)
+                seen.add(group[0])
+        return groups
     order = [primary] if primary in PROVIDERS else []
     for p in FALLBACK_ORDER:
         if p not in order:
             order.append(p)
-    return order
+    return [[p] for p in order]
+
+
+def fallback_order_for(primary: str, cfg: dict[str, Any] | None = None) -> list[str]:
+    return [p for group in _route_groups(primary, cfg) for p in group]
 
 
 # ---------------------------------------------------------------------------
@@ -794,44 +828,88 @@ def _probe_xingchi(cfg: dict[str, Any], timeout: float) -> ProbeResult:
 # ---------------------------------------------------------------------------
 # Public probe API
 # ---------------------------------------------------------------------------
+def _probe_pool_once(provider: str, cfg: dict[str, Any], capability: str, timeout: float) -> ProbeResult:
+    from review_engine.api_transport import call_api_entry
+
+    if capability not in ("text", "vision"):
+        raise ValueError(f"Không hỗ trợ kiểm tra {capability}")
+    entry = pool_entry(provider, cfg)
+    if entry is None:
+        return ProbeResult(provider, False, "skip", error_code="unavailable", capabilities=(capability,),
+                           detail="API đã chọn bị tắt hoặc không còn trong Sheet.")
+    started = time.perf_counter()
+    images = [_VISION_PROBE_IMAGE] if capability == "vision" else None
+    try:
+        call_api_entry(entry, "Reply with only OK.", images=images, timeout=timeout, _probe=True)
+    except InterruptedError:
+        raise
+    except (RuntimeError, OSError, ValueError) as exc:
+        kind = getattr(exc, "kind", "response")
+        if kind not in ("account", "unavailable", "transient", "response", "request", "capability"):
+            kind = "response"
+        detail = _one_line(_redact(str(exc).replace(entry["api"], "***")), 160)
+        return ProbeResult(provider, False, "fail", model=entry["model"], capabilities=(capability,),
+                           error_code=kind, detail=detail, latency_ms=int(1000 * (time.perf_counter() - started)))
+    return ProbeResult(provider, True, "ok", model=entry["model"], capabilities=(capability,),
+                       detail=f"{capability.upper()} OK", latency_ms=int(1000 * (time.perf_counter() - started)))
+
+
+def confirm_pool_capability(provider: str, cfg: dict[str, Any], capability: str) -> ProbeResult:
+    """Confirm a runtime failure on this exact row without updating the GUI cache or trying backups."""
+    from core.cancel_manager import check_cancelled
+
+    check_cancelled()
+    try:
+        timeout = POOL_VISION_PROBE_TIMEOUT if capability == "vision" else POOL_TEXT_PROBE_TIMEOUT
+        return _probe_pool_once(provider, cfg, capability, timeout)
+    finally:
+        check_cancelled()
+
+
+def _preflight_pool(provider: str, cfg: dict[str, Any], timeout: float) -> ProbeResult:
+    from core.cancel_manager import check_cancelled, is_cancelled
+
+    started = time.perf_counter()
+    text_timeout = max(4.0, min(float(timeout), POOL_TEXT_PROBE_TIMEOUT))
+    vision_timeout = max(4.0, min(POOL_VISION_PROBE_TIMEOUT, float(timeout) - 2.0))
+    # The independent GUI test can be launched after a previous queue was stopped.
+    watch_cancel = not is_cancelled()
+    details, supported, unverified = [], [], []
+    code = ""
+    for cap, limit in (("text", text_timeout), ("vision", vision_timeout)):
+        result = _probe_pool_once(provider, cfg, cap, limit)
+        if watch_cancel:
+            check_cancelled()
+        if result.error_code in ("transient", "response"):
+            result = _probe_pool_once(provider, cfg, cap, limit)
+            if watch_cancel:
+                check_cancelled()
+        if result.ok:
+            details.append(result.detail)
+            supported.append(cap)
+        elif result.error_code == "request":
+            # A relay rejecting the tiny test prompt does not prove it will reject a real job.
+            details.append(f"{cap.upper()} chưa xác minh ({result.detail})")
+            supported.append(cap)
+            unverified.append(cap)
+            code = code or "request"
+        elif result.error_code in ("account", "unavailable"):
+            return replace(result, latency_ms=int(1000 * (time.perf_counter() - started)))
+        else:
+            details.append(f"{cap.upper()} lỗi ({result.detail})")
+            code = f"{cap}_unavailable"
+    return ProbeResult(
+        provider, bool(supported), ("warn" if code else "ok") if supported else "fail", model=result.model,
+        error_code=code if supported else result.error_code,
+        detail=" · ".join(details) if code else "OK · TEXT + VISION",
+        latency_ms=int(1000 * (time.perf_counter() - started)),
+        capabilities=tuple(supported), unverified=tuple(unverified),
+    )
+
+
 def _probe_provider_raw(provider: str, cfg: dict[str, Any], timeout: float, include_quota: bool = True) -> ProbeResult:
     if provider.startswith("pool:"):
-        from review_engine.api_transport import call_api_entry
-
-        entry = pool_entry(provider, cfg)
-        if entry is None:
-            return ProbeResult(provider, False, "skip", error_code="missing_entry",
-                               detail="API đã chọn bị tắt hoặc không còn trong Sheet.")
-        started = time.perf_counter()
-        text_timeout = max(4.0, min(float(timeout), POOL_TEXT_PROBE_TIMEOUT))
-        try:
-            call_api_entry(entry, "Reply with only OK.", timeout=text_timeout, _probe=True)
-        except RuntimeError as exc:
-            return ProbeResult(provider, False, "fail", model=entry["model"], error_code="api_error",
-                               detail=_one_line(str(exc).replace(entry["api"], "***"), 160),
-                               latency_ms=int(1000 * (time.perf_counter() - started)))
-        # Text OK is not enough for a VISION route: some relays accept text but hang or
-        # fail on images (a6api gpt-6.2-sol returns upstream_unavailable / timeout).
-        vision_timeout = max(4.0, min(POOL_VISION_PROBE_TIMEOUT, float(timeout) - 2.0))
-        try:
-            call_api_entry(
-                entry, "Reply with only OK.", images=[_VISION_PROBE_IMAGE],
-                timeout=vision_timeout, _probe=True,
-            )
-            return ProbeResult(
-                provider, True, "ok", model=entry["model"], detail="OK · TEXT + VISION",
-                latency_ms=int(1000 * (time.perf_counter() - started)),
-                capabilities=("text", "vision"),
-            )
-        except RuntimeError as exc:
-            reason = _one_line(_redact(str(exc).replace(entry["api"], "***")), 110)
-            return ProbeResult(
-                provider, True, "warn", model=entry["model"],
-                detail=f"TEXT OK · VISION lỗi ({reason})",
-                error_code="vision_unavailable",
-                latency_ms=int(1000 * (time.perf_counter() - started)),
-                capabilities=("text",),
-            )
+        return _preflight_pool(provider, cfg, timeout)
     if provider == "agy":
         return _probe_agy(cfg, timeout, include_quota=include_quota)
     if provider == "agentrouter":
@@ -909,6 +987,76 @@ def cached_results(cfg: dict[str, Any] | None = None) -> dict[str, ProbeResult]:
     return out
 
 
+def _choose_routes(groups: list[list[str]], lookup: Callable[[str], ProbeResult | None],
+                   require_vision: bool = True) -> dict[str, str]:
+    """Try stronger models first. Prefer confirmed support within each selection."""
+    routes = {"text": "", "vision": ""}
+    for group in groups:
+        uncertain = {}
+        for provider in group:
+            result = lookup(provider)
+            if not result or not result.ok:
+                continue
+            for cap in _caps_for(provider, result):
+                if cap in result.unverified:
+                    uncertain.setdefault(cap, provider)
+                elif not routes[cap]:
+                    routes[cap] = provider
+            if routes["text"] and (routes["vision"] or not require_vision):
+                return routes
+        # A rejected test prompt alone should never send the job to another API.
+        for cap, provider in uncertain.items():
+            if not routes[cap]:
+                routes[cap] = provider
+        if routes["text"] and (routes["vision"] or not require_vision):
+            break
+    return routes
+
+
+def _selection_result(provider: str, cfg: dict[str, Any], *, cached: bool) -> ProbeResult | None:
+    order = _selection_order(provider, cfg)
+    checked = {}
+
+    def lookup(candidate: str) -> ProbeResult | None:
+        result = cached_result(candidate, cfg) if cached else probe_provider(candidate, cfg=cfg, force=True)
+        if result is not None:
+            checked[candidate] = result
+        return result
+
+    if len(order) == 1:
+        return lookup(order[0])
+    routes = _choose_routes([order], lookup)
+    if order[0] not in checked:
+        return None
+    winner = routes["text"] or routes["vision"] or order[0]
+    result = checked[winner]
+    if len(checked) == 1:
+        return result
+    active = {cap: checked[p] for cap, p in routes.items() if p}
+    unverified = tuple(cap for cap, r in active.items() if cap in r.unverified)
+    model = result.model
+    if len(set(active_result.provider for active_result in active.values())) > 1:
+        model = " · ".join(f"{cap.upper()} {r.model}" for cap, r in active.items())
+    detail = "\n".join(f"{r.model} · {r.short_detail()}" for r in checked.values())
+    status, error_code = result.status, result.error_code
+    if len(active) == 2:
+        status, error_code = ("warn", "request") if unverified else ("ok", "")
+    return replace(result, model=model, detail=detail, status=status, error_code=error_code,
+                   capabilities=tuple(active), unverified=unverified,
+                   latency_ms=sum(r.latency_ms for r in checked.values()))
+
+
+def probe_selection(provider: str, cfg: dict[str, Any]) -> ProbeResult:
+    """Manual Test AI is scoped to the selected endpoint/key, even in Auto mode."""
+    result = _selection_result(provider, cfg, cached=False)
+    assert result is not None
+    return result
+
+
+def cached_selection_result(provider: str, cfg: dict[str, Any]) -> ProbeResult | None:
+    return _selection_result(provider, cfg, cached=True)
+
+
 # ---------------------------------------------------------------------------
 # Route session
 # ---------------------------------------------------------------------------
@@ -926,21 +1074,23 @@ class RouteSession:
     config_sig: str = ""
     labels: dict[str, str] = field(default_factory=dict)
     require_vision: bool = True
+    failed_by_capability: dict[str, set[str]] = field(default_factory=lambda: {"text": set(), "vision": set()})
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     @property
     def ok(self) -> bool:
-        return bool(self.routes.get("text")) and (
-            not self.require_vision or bool(self.routes.get("vision"))
-        )
+        with self._lock:
+            return bool(self.routes.get("text")) and (
+                not self.require_vision or bool(self.routes.get("vision"))
+            )
 
     @property
     def text_provider(self) -> str:
-        return self.routes.get("text", "")
+        return self.provider_for("text")
 
     @property
     def vision_provider(self) -> str:
-        return self.routes.get("vision", "")
+        return self.provider_for("vision")
 
     def provider_for(self, capability: str = "text") -> str:
         with self._lock:
@@ -950,34 +1100,37 @@ class RouteSession:
         with self._lock:
             self.waf_hit = True
 
-    def mark_failed(self, provider: str, reason: str = "") -> list[tuple[str, str, str]]:
-        """Mark provider dead for this job and advance TEXT/VISION routes.
+    def mark_failed(self, provider: str, reason: str = "", *,
+                    capability: str | None = None) -> list[tuple[str, str, str]]:
+        """Advance only the affected route, or both for a provider-wide failure.
 
-        In strict mode routes become empty (no automatic fallback). In auto mode each
+        Strict sessions contain only models belonging to the selected API. Each
         affected route advances to the next healthy provider in `order` that supports
         the capability. Returns list of `(capability, old_provider, new_provider)`.
         """
         changes: list[tuple[str, str, str]] = []
         with self._lock:
-            self.failed.add(provider)
-            for cap in ("text", "vision"):
+            if capability is None:
+                self.failed.add(provider)
+            elif capability in ("text", "vision"):
+                self.failed_by_capability[capability].add(provider)
+            else:
+                raise ValueError(f"Không hỗ trợ chuyển {capability}")
+            for cap in ((capability,) if capability else ("text", "vision")):
                 if self.routes.get(cap) != provider:
                     continue
                 old = provider
-                if self.strict:
-                    nxt = ""
-                else:
-                    nxt = ""
-                    for p in self.order:
-                        if p == provider or p in self.failed:
-                            continue
-                        r = self.results.get(p)
-                        if cap not in _caps_for(p, r):
-                            continue
-                        # Untested backups get their first real request only after failure.
-                        if r is None or r.ok:
-                            nxt = p
-                            break
+                nxt = ""
+                for p in self.order:
+                    if p == provider or p in self.failed or p in self.failed_by_capability[cap]:
+                        continue
+                    r = self.results.get(p)
+                    if cap not in _caps_for(p, r):
+                        continue
+                    # Untested backups get their first real request only after failure.
+                    if r is None or r.ok:
+                        nxt = p
+                        break
                 self.routes[cap] = nxt
                 changes.append((cap, old, nxt))
         return changes
@@ -999,7 +1152,7 @@ class RouteSession:
         vis_lbl = self.label(self.vision_provider) if self.vision_provider else "—"
         lines: list[str] = []
         prim_res = self.results.get(self.primary)
-        if (not self.strict) and is_routed_provider(self.primary) and self.text_provider and self.text_provider != self.primary:
+        if is_routed_provider(self.primary) and self.text_provider and self.text_provider != self.primary:
             why = prim_res.short_detail() if prim_res is not None else "không khả dụng"
             lines.append(
                 f"🛟 [AI Preflight] AI đã chọn ({self.label(self.primary)}) không khả dụng ({why}) "
@@ -1027,6 +1180,9 @@ def _missing_route_error(
     cfg: dict[str, Any], primary: str, strict: bool, results: dict[str, ProbeResult],
     missing_caps: list[str],
 ) -> str:
+    if strict and len(results) > 1:
+        reasons = " | ".join(f"{provider_label(p, cfg)}: {r.short_detail()}" for p, r in results.items())
+        return f"Chế độ Strict: XingchiAPI thiếu {' + '.join(missing_caps).upper()}. {reasons}"
     if strict and is_routed_provider(primary):
         pr = results.get(primary)
         if pr is None or not pr.ok:
@@ -1050,6 +1206,24 @@ def _missing_route_error(
                 reasons.append(f"{provider_label(p, cfg)} {r.icon}{ms}: {r.short_detail()}")
         parts.append(f"Thiếu AI cho {cap_lbl}: " + "; ".join(reasons))
     return " | ".join(parts) or "Không có AI khả dụng sau preflight."
+
+
+def legacy_probe_kind(result: ProbeResult) -> str:
+    """Only explicit availability signals on a legacy client may advance its route."""
+    if result.error_code in ("missing_cli", "no_key", "model_error", "import_error"):
+        return "unavailable"
+    if result.error_code in ("not_logged_in", "quota_exceeded"):
+        return "account"
+    if result.error_code == "key_error":
+        if "HTTP 429" in result.detail:
+            return "transient"
+        if "HTTP 403" in result.detail and not any(v in result.detail.lower() for v in (
+                "inactive", "invalid_api_key", "insufficient", "unauthorized")):
+            return "request"
+        return "account"
+    if result.error_code in ("timeout", "network_error", "server_error", "empty_response", "agy_error"):
+        return "transient"
+    return "request"
 
 
 def plan_routes(
@@ -1078,19 +1252,19 @@ def plan_routes(
             primary=primary, strict=strict_mode, order=[primary], results={},
             routes={"text": primary, "vision": primary}, config_sig=config_sig,
         )
-    order = [primary] if strict_mode else fallback_order_for(primary, cfg)
+    groups = [_selection_order(primary, cfg)] if strict_mode else _route_groups(primary, cfg)
+    order = [p for group in groups for p in group]
     checked: dict[str, ProbeResult] = {}
     if results is not None:
         for p in order:
             checked[p] = results.get(p) or ProbeResult(
                 p, False, "skip", detail="Chưa kiểm tra.", error_code="not_probed",
             )
+        routes = _choose_routes(groups, checked.get, require_vision=True)
     elif probe:
         from core.cancel_manager import check_cancelled
 
-        have_text = False
-        have_vision = False
-        for p in order:
+        def check_provider(p: str) -> ProbeResult:
             check_cancelled()
             # Never skip the selected AI because of a failure cached on another job.
             cached = None if force else cached_result(p, cfg)
@@ -1098,19 +1272,20 @@ def plan_routes(
                 p, cfg, timeout=timeout, force=True, include_quota=include_quota,
             )
             check_cancelled()
+            if not p.startswith("pool:") and not result.ok:
+                if legacy_probe_kind(result) == "transient":
+                    result = probe_provider(p, cfg, timeout=timeout, force=True, include_quota=include_quota)
+                    check_cancelled()
+                if not result.ok and legacy_probe_kind(result) == "request":
+                    result = replace(result, ok=True, status="warn", detail="Chưa xác minh được yêu cầu thử.")
             checked[p] = result
-            if result.ok:
-                caps = _caps_for(p, result)
-                have_text = have_text or ("text" in caps)
-                have_vision = have_vision or ("vision" in caps)
-                if have_text and (not require_vision or have_vision):
-                    break
+            return result
 
-    def first_for(cap: str) -> str:
-        return next((p for p in order if cap in _caps_for(p, checked.get(p)) and
-                     (p not in checked or checked[p].ok)), "")
-
-    routes = {cap: first_for(cap) for cap in ("text", "vision")}
+        routes = _choose_routes(groups, check_provider, require_vision)
+    else:
+        routes = {cap: primary for cap in ("text", "vision")}
+    if results is None and not require_vision and not routes["vision"]:
+        routes["vision"] = next((p for p in order if p not in checked and "vision" in _capabilities(p)), "")
     missing = [cap for cap, p in routes.items() if not p and (cap == "text" or require_vision)]
     return RouteSession(
         primary=primary, strict=strict_mode, order=order, results=checked, routes=routes,

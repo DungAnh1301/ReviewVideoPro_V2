@@ -50,6 +50,10 @@ _BUILTIN_NAMES: dict[str, str] = {
     "7686007185922460948": "Mềm mại căng mọng",
     "7707492827076267265": "Thu dịu dàng",
     "7551029505054264629": "Đồng cỏ tiên",
+    "7697112865588710677": "Berlin lạnh giá",
+    "7707404986573131009": "Ánh phong rực rỡ",
+    "7714515437823790388": "Lấp lánh sao Bắc Cực",
+    "7683022926613974279": "Chữa lành dịu nhẹ",
 }
 _BUILTIN_ORDER = ["7661910111266409735", "7426678351957332497", "7480476382338813239", "7278664241702244865"]
 
@@ -239,7 +243,10 @@ def bundle_filter(effect_id: str, name: str = "") -> bool:
     eid = str(effect_id or "").strip()
     if not eid:
         return False
-    bg_b, skin_b, sharp, src = _extract_from_capcut(eid)
+    try:
+        bg_b, skin_b, sharp, src = _extract_from_capcut(eid)
+    except (OSError, zipfile.BadZipFile):
+        return False
     if bg_b is None and skin_b is None:
         return False
     nm = str(name or "").strip() or _BUILTIN_NAMES.get(eid) or ""
@@ -258,13 +265,54 @@ def bundle_filter(effect_id: str, name: str = "") -> bool:
         return False
 
 
-def bundle_all_filters() -> list[str]:
+def bundle_all_filters(refresh: bool = False) -> list[str]:
     """Bundle toàn bộ bộ lọc CapCut trích được vào thư mục tool (để chạy trên máy không có CapCut)."""
     done: list[str] = []
-    for f in list_capcut_filters(refresh=False):
+    for f in list_capcut_filters(refresh=refresh):
         if bundle_filter(f["id"], f["name"]):
             done.append(f["id"])
     return done
+
+
+def _lumi_lut_blob(effect_root: Path) -> tuple[bytes | None, str]:
+    """Read the selected LUT in exported lvFilter packs.
+
+    These packs also contain a reusable template LUT under effects/LumiLvFilter.
+    Their selected image is under resource/images. Only accept lvFilter packs
+    with one unambiguous 64-cubed image in that directory.
+    """
+    def selected_image(script: bytes, images: list[tuple[str, bytes]]) -> tuple[bytes | None, str]:
+        if not re.search(rb"ae_effectType\s*=\s*['\"]lvFilter['\"]", script):
+            return None, ""
+        valid = [(name, raw) for name, raw in images
+                 if _decode_lut64_from_png(_decode_png(raw)) is not None]
+        return (valid[0][1], valid[0][0]) if len(valid) == 1 else (None, "")
+
+    for script in sorted(effect_root.glob("*/AmazingFeature/lua/LumiFamily/LumiExportData.lua")):
+        images = script.parents[2] / "resource" / "images"
+        result = selected_image(script.read_bytes(),
+                                [(str(p.relative_to(effect_root)), p.read_bytes())
+                                 for p in sorted(images.glob("*.png"))])
+        if result[0] is not None:
+            return result
+    for archive in sorted(effect_root.glob("*_tmp")):
+        if not archive.is_file() or not zipfile.is_zipfile(archive):
+            continue
+        with zipfile.ZipFile(archive) as z:
+            paths = {p.filename.lower(): p for p in z.infolist()}
+            for name, item in paths.items():
+                if not ("/" + name).endswith("/amazingfeature/lua/lumifamily/lumiexportdata.lua"):
+                    continue
+                if item.file_size > 2 * 1024 * 1024:
+                    continue
+                image_dir = name.rsplit("/lua/", 1)[0] + "/resource/images/"
+                images = [(path, z.read(info)) for path, info in paths.items()
+                          if path.rsplit("/", 1)[0] + "/" == image_dir
+                          and path.endswith(".png") and info.file_size <= 8 * 1024 * 1024]
+                result = selected_image(z.read(item), images)
+                if result[0] is not None:
+                    return result
+    return None, ""
 
 
 def _extract_from_capcut(effect_id: str) -> tuple[bytes | None, bytes | None, float, str]:
@@ -335,6 +383,10 @@ def _extract_from_capcut(effect_id: str) -> tuple[bytes | None, bytes | None, fl
         if nm in found:
             skin_bytes = found[nm]
             break
+    if bg_bytes is None and skin_bytes is None:
+        bg_bytes, selected = _lumi_lut_blob(eff_root)
+        if bg_bytes is not None:
+            source = f"lvFilter:{selected}"
     sharp = _sharp_factor_from_text("\n".join(all_txt_parts))
     return bg_bytes, skin_bytes, sharp, source
 
@@ -430,7 +482,9 @@ def _effective_lut(effect_id: str) -> tuple[np.ndarray, float]:
         bg, skin, sharp, _src = _load_lut_pair(effect_id)
         grid, _ = _identity_grid()
         if skin is None:
-            skin_eff = grid
+            # A single global LUT maps every pixel, including skin colors.
+            _EFFECTIVE_CACHE[effect_id] = (bg.copy(), float(sharp))
+            return _EFFECTIVE_CACHE[effect_id]
         else:
             # Nếu LUT da gần như identity (vd "Trời trong xanh") → dùng thẳng identity
             if float(np.max(np.abs(skin - grid))) < 0.004:
@@ -563,10 +617,10 @@ def list_capcut_filters(refresh: bool = False, only_available: bool = True) -> l
         if bg_b is None and skin_b is None:
             continue
         seen.add(eid)
-        nm = names.get(eid) or _BUILTIN_NAMES.get(eid) or ""
-        if not nm:
-            # Bộ lọc không rõ tên (cache cũ, không có trong draft) → ẩn khỏi dropdown
+        if not any(_decode_lut64_from_png(_decode_png(raw)) is not None
+                   for raw in (bg_b, skin_b) if raw is not None):
             continue
+        nm = names.get(eid) or f"CapCut {eid}"
         has_skin = skin_b is not None
         out.append(
             {

@@ -3,7 +3,7 @@
 Consumes an immutable `SelectionPlan` and produces:
 - Clean long-block clips (`condense_block_XXX.mp4`) with original audio preserved, consonant-safe 25ms micro-fades,
   and per-source (NEVER per-subclip) loudness balancing so room tone never pumps across cuts.
-- Exact time-mapped SRT & CapCut Captions (`original` | `translate` | `off`) via `t_new = P_i + (t_src - a_i) / eff_speed`.
+- Original-language SRT & CapCut captions mapped to the final playback timeline.
 - Optional `skip_master_mp4=True` fast path for instant CapCut PC multi-track export.
 """
 
@@ -22,6 +22,7 @@ from typing import Any
 
 from core import hardware_manager
 from core.config_manager import atomic_write_json
+from core.source_language import allow_subtitles, language_code, source_language as detect_source_language
 from core.voice_engine import VoiceEngine, _fmt_srt_time, probe_audio_duration
 from review_engine.beat_locked_editor import CREATE_NO_WINDOW, BeatLockedEditor, _ffmpeg_escape_path, _run_ffmpeg
 from review_engine.smart_condenser import (
@@ -34,6 +35,30 @@ from review_engine.smart_condenser import (
 )
 
 logger = logging.getLogger("CondenseRenderer")
+
+
+def _add_original_word_timings(
+    cues: list[dict[str, Any]],
+    words_by_block: dict[int, list[tuple[str, float, float]]],
+) -> None:
+    """Time the final spelling of each caption against its own occurrence in the edit."""
+    from review_engine.action_story_voice import _align_beat
+
+    for index, cue in enumerate(cues, 1):
+        spoken = words_by_block.get(cue["block_index"])
+        if not spoken:
+            continue
+        beat = dict(beat_id=index, narration=cue["text"],
+                    timeline_start=cue["start"], timeline_end=cue["end"])
+        try:
+            # Both the cue and the projected words are already on the MP4 clock.
+            words = _align_beat(beat, spoken, 1.0)["words"]
+        except ValueError:
+            continue
+        # Keep sentence timing if splitting or a zero-length token would lose text.
+        if ([w["text"] for w in words] == cue["text"].split()
+                and all(w["end"] - w["start"] >= 0.02 for w in words)):
+            cue["words"] = words
 
 
 def write_mapped_cues_srt(cues: list[dict[str, Any]], out_srt: Path, max_chars: int = 54) -> Path:
@@ -206,6 +231,7 @@ class CondenseRenderer:
         cues_by_source: dict[int, list[dict[str, Any]]],
         blocks: list[SelectedBlock],
         job_path: Path,
+        source_language: str,
         model_size: str = "small",
         device: str = "auto",
         max_gaps_to_probe: int = 6,
@@ -292,6 +318,10 @@ class CondenseRenderer:
                     },
                     max_no_speech_prob=0.72,
                 )
+                # Each gap is a separate Whisper run. Verify it before its language
+                # label is lost in the surrounding, much longer source transcript.
+                if not extra_cues or not allow_subtitles(extra_cues, source_language, log=logger.debug):
+                    continue
                 for ec in extra_cues:
                     abs_s = round(pad_s + float(ec["start"]), 3)
                     abs_e = round(pad_s + float(ec["end"]), 3)
@@ -307,6 +337,8 @@ class CondenseRenderer:
                             "text": str(ec["text"]).strip(),
                         })
                         rescued_count += 1
+            except InterruptedError:
+                raise
             except Exception as exc:
                 logger.debug("Local gap rescue skipped on %.1f-%.1fs (%s)", g0, g1, exc)
             finally:
@@ -329,13 +361,14 @@ class CondenseRenderer:
         job_dir: str | Path,
         output_mp4: str | Path,
         shot_catalog: dict[str, Any] | None = None,
-        subtitle_mode: str = "original",  # original | translate | off
+        subtitle_mode: str = "original",  # original | off
         target_language: str = "en",
         planner: SmartCondensePlanner | None = None,
         final_speed: float = 1.0,
         final_volume_pct: float = 100.0,
         frame_transform: dict[str, Any] | None = None,
         skip_master_mp4: bool = False,
+        source_language: str | None = None,
     ) -> dict[str, Any]:
         """Render SelectionPlan into CapCut multi-track segments + mapped subtitles + optional MP4."""
         job_path = Path(job_dir)
@@ -449,7 +482,11 @@ class CondenseRenderer:
             # while real chapter jump cuts get full ±6% variation for Content-ID timing safety!
             spd_lo = max(0.85, eff_speed * 0.94)
             spd_hi = min(1.50, eff_speed * 1.06)
-            if is_seamless_from_prev:
+            if not skip_master_mp4:
+                # The MP4 master applies one speed to the complete concat. Its
+                # captions and hook/body join must use that same playback clock.
+                blk_speed = eff_speed
+            elif is_seamless_from_prev:
                 drift = random.uniform(-0.025, 0.025)
                 if abs(drift) < 0.01:
                     drift = 0.015 if prev_speed <= eff_speed else -0.015
@@ -478,7 +515,17 @@ class CondenseRenderer:
 
         # Map subtitles accurately onto the condensed post-speed timeline!
         est_total_out = round(sum(real_block_out_durs.values()), 3)
-        sub_mode = (subtitle_mode or "original").strip().lower()
+        sub_mode = "off" if (subtitle_mode or "").strip().lower() == "off" else "original"
+        if source_language is None:
+            source_language = detect_source_language({}, cues_by_source.get(plan.blocks[0].source_index))
+        detected = {language_code(cue["detected_language"]) for cues in cues_by_source.values()
+                    for cue in cues if cue.get("detected_language")}
+        if sub_mode != "off" and detected - {"", source_language}:
+            logger.info("⏭ [Phụ đề] Whisper và tiếng nguồn không khớp, bỏ phụ đề.")
+            sub_mode = "off"
+        if sub_mode != "off" and (not source_language or source_language == "vi"):
+            logger.info("⏭ [Phụ đề] Bỏ qua vì tiếng gốc là %s.", source_language or "chưa xác định")
+            sub_mode = "off"
         srt_path = job_path / "review.srt"
         mapped_cues: list[dict[str, Any]] = []
         if sub_mode != "off":
@@ -486,16 +533,21 @@ class CondenseRenderer:
                 cues_by_source=cues_by_source,
                 blocks=speed_tagged_blocks,
                 job_path=job_path,
+                source_language=source_language,
                 model_size=str((planner.llm.cfg if planner and hasattr(planner, "llm") else {}).get("whisper_model", "small")),
                 device=str((planner.llm.cfg if planner and hasattr(planner, "llm") else {}).get("whisper_device", "auto")),
             )
+            words_by_block = None if skip_master_mp4 else {}
             raw_mapped = map_subtitles_to_condensed_timeline(
                 cues_by_source=rescued_cues_by_source,
                 blocks=speed_tagged_blocks,
                 real_block_out_durs=real_block_out_durs,
+                words_by_block=words_by_block,
             )
             mapped_cues = merge_readable_subtitle_cues(raw_mapped, total_out_dur_sec=est_total_out)
-            if sub_mode == "original" and mapped_cues and planner is not None:
+            if not allow_subtitles(mapped_cues, source_language):
+                mapped_cues = []
+            if mapped_cues and planner is not None:
                 ctx_sum = " | ".join(b.summary for b in plan.blocks if b.summary)[:650]
                 logger.info("📝 [Thu Gọn Gốc] Đang rà soát & chuẩn hóa tên riêng / chính tả cho %d câu phụ đề...", len(mapped_cues))
                 mapped_cues = planner.proofread_mapped_cues(
@@ -504,11 +556,12 @@ class CondenseRenderer:
                     context_summary=ctx_sum,
                     job_dir=job_path,
                 )
-            elif sub_mode == "translate" and mapped_cues and planner is not None:
-                logger.info("🌐 Đang dịch %d câu phụ đề sang ngôn ngữ đích (%s)...", len(mapped_cues), target_language)
-                mapped_cues = planner.translate_mapped_cues(mapped_cues, target_language=target_language, job_dir=job_path)
+                if not allow_subtitles(mapped_cues, source_language):
+                    mapped_cues = []
             # Re-verify strict non-overlap & [0, est_total_out] invariants AFTER final AI edit!
             mapped_cues = enforce_subtitle_invariants(mapped_cues, total_out_dur_sec=est_total_out, epsilon_sec=0.02)
+            if words_by_block:
+                _add_original_word_timings(mapped_cues, words_by_block)
             write_mapped_cues_srt(mapped_cues, srt_path)
         else:
             srt_path.write_text("", encoding="utf-8")
@@ -672,12 +725,12 @@ class CondenseRenderer:
                 "skipped_master_mp4": False,
             }
 
-        out_srt_sidecar = out_mp4_path.with_suffix(".srt")
+        published_srt = ""
         if sub_mode != "off" and srt_path.is_file() and mapped_cues:
             try:
-                shutil.copy2(srt_path, out_srt_sidecar)
-            except Exception:
-                pass
+                published_srt = str(shutil.copy2(srt_path, out_mp4_path.with_suffix(".srt")))
+            except OSError:
+                published_srt = str(srt_path)
 
         out_qa_json = out_mp4_path.with_name(f"{out_mp4_path.stem}_qa.json")
         atomic_write_json(
@@ -693,7 +746,9 @@ class CondenseRenderer:
 
         return {
             "output_mp4": "" if skip_master_mp4 else str(out_mp4_path),
-            "srt_path": str(out_srt_sidecar) if out_srt_sidecar.is_file() else (str(srt_path) if mapped_cues else ""),
+            "source_language": source_language,
+            "subtitles_enabled": bool(mapped_cues),
+            "srt_path": published_srt,
             "mapped_cues": mapped_cues,
             "qa_json_path": str(out_qa_json),
             "duration_sec": qa_report["duration_sec"],

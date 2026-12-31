@@ -4,19 +4,95 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import threading
+import time
+from concurrent.futures import Future, wait
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 import requests
 
 from core import cancel_manager
+from review_engine.review_features import analysis_enabled
 
 
 _CHAT, _RESPONSES, _MESSAGES = "/chat/completions", "/responses", "/messages"
 _ENDPOINTS = (_CHAT, _RESPONSES, _MESSAGES)
 _Images = str | Path | Iterable[str | Path] | None
+# Read inactivity, including the wait for the first byte. An active stream can run longer.
+ANALYSIS_READ_TIMEOUT = 600.0
+_PROGRESS_INTERVAL = 60.0
+_ERROR_DETAIL_TIMEOUT = 2.0
+logger = logging.getLogger("LLMClient")
+
+
+class ApiCallError(RuntimeError):
+    """Safe user-facing detail and a separate routing decision input."""
+
+    def __init__(self, message: str, *, kind: str, reduce_images: bool = False):
+        super().__init__(message)
+        self.kind = kind
+        self.reduce_images = reduce_images
+
+
+def _failure_kind(data: Any, status: int = 0) -> str:
+    """Inspect only error metadata. Never forward bodies, prompts or keys to logs."""
+    if status in (401, 402):
+        return 'account'
+    if status == 413:
+        return 'request'
+    if status == 408 or 500 <= status < 600:
+        return 'transient'
+    if isinstance(data, dict):
+        nested = data.get('response')
+        if isinstance(nested, dict):
+            data = nested
+        data = data.get('error') or data.get('incomplete_details') or data
+    if isinstance(data, dict):
+        data = ' '.join(str(data.get(k) or '') for k in ('code', 'type', 'message', 'reason'))
+    detail = str(data or '')[:1500].lower().replace('_', ' ').replace('-', ' ')
+    if any(s in detail for s in (
+        'invalid api key', 'incorrect api key', 'key disabled', 'key expired', 'key revoked',
+        'account disabled', 'account suspended', 'user inactive', 'authentication error',
+        'insufficient quota', 'quota exhausted', 'quota reached', 'quota exceeded',
+        'exceeded your current quota', 'insufficient balance', 'insufficient credits', 'billing hard limit',
+    )):
+        return 'account'
+    if status == 429:
+        return 'transient'
+    if any(s in detail for s in (
+        'unsupported image input', 'unsupported input image', 'image input is not supported',
+        'image input not supported', 'input image is not supported', 'input image not supported',
+        'image inputs are not supported', 'does not support image', 'does not support vision',
+        'does not accept image', 'images are not supported', 'vision not supported',
+    )):
+        return 'capability'
+    if status in (404, 405, 410) or (status != 403 and any(s in detail for s in (
+        'model not found', 'unknown model', 'model does not exist', 'model not supported',
+        'api route not found', 'unknown endpoint', 'unsupported endpoint',
+    ))):
+        return 'unavailable'
+    if status or any(s in detail for s in (
+        'invalid request', 'context length', 'content filter', 'content policy', 'prompt too long',
+        'max output tokens', 'invalid image', 'payload too large', 'unsupported parameter',
+    )):
+        return 'request'
+    if any(s in detail for s in ('server error', 'upstream error', 'upstream unavailable', 'rate limit',
+                                 'timeout', 'timed out', 'overloaded', 'temporarily unavailable')):
+        return 'transient'
+    return 'response'
+
+
+def _check_response(data: dict) -> None:
+    if (data.get('error') or data.get('status') in ('failed', 'incomplete', 'cancelled', 'canceled')
+            or data.get('type') in ('error', 'response.failed', 'response.incomplete',
+                                    'response.cancelled', 'response.canceled')):
+        raise ApiCallError('API báo lỗi hoặc phản hồi chưa hoàn tất.', kind=_failure_kind(data))
+    if data.get('choices') and data['choices'][0].get('finish_reason') in ('length', 'content_filter'):
+        raise ApiCallError('API dừng trả lời do giới hạn độ dài hoặc nội dung.', kind='request')
 
 
 def _prefers_responses(provider: str, model: str) -> bool:
@@ -35,7 +111,7 @@ def _endpoints(url: str, provider: str, model: str) -> list[tuple[str, str]]:
     parsed = urlsplit(base)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
             or parsed.query or parsed.fragment or "\\" in base or any(c.isspace() for c in base)):
-        raise RuntimeError("Web URL cần dùng HTTPS và không chứa thông tin đăng nhập hoặc query.")
+        raise ApiCallError("Web URL cần dùng HTTPS và không chứa thông tin đăng nhập hoặc query.", kind='request')
     for endpoint in _ENDPOINTS:
         if parsed.path.lower().endswith(endpoint):
             return [(base, endpoint)]  # The exact URL is authoritative, even on a known host.
@@ -125,9 +201,14 @@ def _vision_input(images: _Images, provider: str, max_quality: bool) -> tuple[li
     if not images:
         return [], ""
     timeline = ""
+    enriched = analysis_enabled()
     if isinstance(images, (str, Path)) and not str(images).startswith("data:") and Path(images).is_dir():
         directory = Path(images)
         files = sorted(directory.glob("shot_sheet_*.jpg"))
+        if enriched:
+            if not files:
+                raise ApiCallError('Thiếu lưới ảnh. Dừng để tránh phân tích nhầm bằng văn bản.', kind='request')
+            max_quality = max_quality or (directory / '.hq').is_file()
         timeline_file = directory / "shot_timeline.txt"
         if timeline_file.is_file():
             timeline = timeline_file.read_text(encoding="utf-8", errors="replace")[:24000]
@@ -136,8 +217,14 @@ def _vision_input(images: _Images, provider: str, max_quality: bool) -> tuple[li
     # Preserve the existing relay limits and sample across the whole video.
     limit = 6 if provider == "xingchi" else 8
     if len(files) > limit:
+        if enriched:
+            if isinstance(images, (str, Path)) and (Path(images) / 'shot_sheets.json').is_file():
+                raise ApiCallError('Cần chia lô theo bản đồ ảnh.', kind='request', reduce_images=True)
+            logger.warning('Lượt ảnh cũ lấy mẫu %d/%d ảnh. Không coi phần còn lại là đã xác minh.', limit, len(files))
         files = [files[round(i * (len(files) - 1) / (limit - 1))] for i in range(limit)]
     width = 960 if len(files) >= 4 else (0 if max_quality else 1280)
+    if enriched and max_quality:
+        width = 0
     return [_image_uri(f, width) for f in files], timeline
 
 
@@ -187,8 +274,7 @@ def _request(endpoint: str, provider: str, model: str, key: str, system: str,
 
 
 def _output(data: dict) -> str:
-    if data.get("error") or data.get("status") in ("failed", "incomplete", "cancelled"):
-        raise RuntimeError("API báo lỗi hoặc phản hồi chưa hoàn tất.")
+    _check_response(data)
     if data.get("choices"):
         content = data["choices"][0]["message"]["content"]
     elif data.get("output_text"):
@@ -202,12 +288,12 @@ def _output(data: dict) -> str:
     return "\n".join(p["text"] for p in content if p.get("type") in ("text", "output_text")).strip()
 
 
-def _stream_output(response: requests.Response, *, probe: bool) -> str:
+def _stream_output(response: requests.Response, *, check_stop: Callable[[], None]) -> str:
     chunks = []
     full = ""
+    started = False
     for line in response.iter_lines():
-        if not probe:
-            cancel_manager.check_cancelled()
+        check_stop()
         if not line.startswith(b"data:"):
             continue
         raw = line[5:].strip()
@@ -216,9 +302,9 @@ def _stream_output(response: requests.Response, *, probe: bool) -> str:
         if not raw:
             continue
         event = json.loads(raw)
+        started = True
         kind = event.get("type")
-        if event.get("error") or kind in ("error", "response.failed", "response.incomplete"):
-            raise RuntimeError("API báo lỗi khi đang nhận dữ liệu.")
+        _check_response(event)
         if kind == "response.output_text.delta":
             chunks.append(event["delta"])
         elif kind == "response.output_text.done":
@@ -229,55 +315,165 @@ def _stream_output(response: requests.Response, *, probe: bool) -> str:
         elif event.get("choices"):
             chunks.append(event["choices"][0].get("delta", {}).get("content") or "")
     else:
-        if not full:
-            raise RuntimeError("API ngắt kết nối trước khi trả lời xong.")
+        # Some relays close cleanly after output_text.done without a response.completed
+        # envelope. Only an explicit final text can stand alone, never partial deltas.
+        if started and not full:
+            raise ApiCallError("API ngắt kết nối trước khi trả lời xong.", kind='transient', reduce_images=True)
     return (full or "".join(chunks)).strip()
 
 
-def call_api_entry(entry: dict[str, Any], prompt: str, images: _Images = None, timeout: float = 120,
+class _ApiRequest:
+    """One HTTP exchange. Only the calling thread may retry or change endpoints."""
+
+    def __init__(self, probe: bool, vision: bool, timeout: float):
+        self.probe = probe
+        self.mode = 'VISION' if vision else 'TEXT'
+        self.timeout = timeout
+        # The bundled HTTP client also uses the connect timeout to write the body.
+        self.send_timeout = min(45 if vision and not probe else 15, timeout)
+        self.phase = "trước khi nhận phản hồi HTTP"
+        self.stopped = threading.Event()
+        self.error_status: tuple[float, ApiCallError] | None = None
+
+    def check_stop(self) -> None:
+        if not self.probe:
+            if self.stopped.is_set():
+                raise InterruptedError("Đã dừng chờ phản hồi AI.")
+            cancel_manager.check_cancelled()
+
+    def read_timeout(self) -> ApiCallError:
+        return ApiCallError(f"Hết thời gian chờ API {self.phase} "
+                            f"(giới hạn {self.timeout:g} giây không nhận dữ liệu).",
+                            kind='transient', reduce_images=True)
+
+    def _http_error(self, response: requests.Response, endpoint: str, can_fallback: bool) -> None:
+        status = response.status_code
+        message = f"API trả về HTTP {status} ({endpoint})."
+        basic = ApiCallError(message, kind=_failure_kind(None, status), reduce_images=status == 413)
+        if status in (401, 402, 408, 413) or status >= 500:
+            raise basic
+        # A known error must not wait for the analysis timeout if its detail body stalls.
+        self.error_status = (time.monotonic() + _ERROR_DETAIL_TIMEOUT, basic)
+        try:
+            if can_fallback and _unsupported_endpoint(response):
+                return
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = response.text[:1500]
+        except (requests.RequestException, TimeoutError, ConnectionError):
+            raise basic from None
+        raise ApiCallError(message, kind=_failure_kind(detail, status))
+
+    def _send(self, target: str, endpoint: str, headers: dict, payload: dict, can_fallback: bool) -> str | None:
+        self.check_stop()
+        # Inspect headers as soon as they arrive, including for non-streaming JSON.
+        with requests.post(target, headers=headers, auth=_use_entry_headers, json=payload,
+                           timeout=(self.send_timeout, self.timeout), stream=True, allow_redirects=False) as response:
+            self.check_stop()
+            self.phase = "khi đọc phản hồi HTTP"
+            if not 200 <= response.status_code < 300:
+                self._http_error(response, endpoint, can_fallback)
+                return None
+            mime = response.headers.get("Content-Type", "").lower()
+            if "event-stream" in mime or (payload.get("stream") and "json" not in mime):
+                self.phase = "khi nhận luồng SSE"
+                text = _stream_output(response, check_stop=self.check_stop)
+            else:
+                text = _output(response.json())
+            if text:
+                return text
+            raise ApiCallError("API trả về nội dung rỗng.", kind='response')
+
+    def execute(self, target: str, endpoint: str, headers: dict, payload: dict, can_fallback: bool) -> str | None:
+        if self.probe:
+            return self._send(target, endpoint, headers, payload, can_fallback)
+        result: Future[str | None] = Future()
+
+        def run() -> None:
+            try:
+                result.set_result(self._send(target, endpoint, headers, payload, can_fallback))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        started = time.monotonic()
+        next_log = started + _PROGRESS_INTERVAL
+        threading.Thread(target=run, name=f"AI-{self.mode}", daemon=True).start()
+        try:
+            while not wait([result], timeout=0.25).done:
+                self.check_stop()
+                now = time.monotonic()
+                if self.error_status:
+                    deadline, error = self.error_status
+                    if now >= deadline:
+                        raise error
+                elif now >= next_log:
+                    logger.info("⏳ [AI ROUTE] %s · Đang chờ AI trả lời, đã qua %.0f giây. "
+                                "Giới hạn chờ là %g giây liên tiếp không nhận dữ liệu.",
+                                self.mode, now - started, self.timeout)
+                    next_log = now + _PROGRESS_INTERVAL
+            self.check_stop()
+            return result.result()
+        finally:
+            # Discard late data even after another job resets the global Stop flag.
+            self.stopped.set()
+
+
+def call_api_entry(entry: dict[str, Any], prompt: str, images: _Images = None,
+                   timeout: float = ANALYSIS_READ_TIMEOUT,
                    *, system_prompt: str = "", prefer_tier: str = "low", max_quality: bool = False,
                    _probe: bool = False) -> str:
     """Call exactly the selected URL/key/model. Never include server bodies or keys in errors."""
     url, key, model, provider = (str(entry.get(k) or "").strip() for k in ("url", "api", "model", "provider"))
     if not url or not key or not model:
-        raise RuntimeError("Thiếu Web URL, API Key hoặc Model.")
+        raise ApiCallError("Thiếu Web URL, API Key hoặc Model.", kind='request')
     if any(c in model for c in ",;\r\n"):
-        raise RuntimeError("Mỗi lần gọi API chỉ dùng một model.")
+        raise ApiCallError("Mỗi lần gọi API chỉ dùng một model.", kind='request')
     try:
         endpoints = _endpoints(url, provider, model)
         image_uris, timeline = _vision_input(images, provider, max_quality)
-        if timeline:
-            prompt = f"SHOT TIMELINE & DIALOGUE:\n{timeline}\n\n{prompt}"
-        for index, (target, endpoint) in enumerate(endpoints):
-            if not _probe:
-                cancel_manager.check_cancelled()
-            headers, payload = _request(endpoint, provider, model, key, system_prompt, prompt, image_uris, prefer_tier)
-            stream = payload.get("stream", False)
-            with requests.post(target, headers=headers, auth=_use_entry_headers, json=payload,
-                               timeout=(min(15, timeout), timeout), stream=stream, allow_redirects=False) as response:
-                if not 200 <= response.status_code < 300:
-                    if index + 1 < len(endpoints) and _unsupported_endpoint(response):
-                        continue
-                    raise RuntimeError(f"API trả về HTTP {response.status_code} ({endpoint}).")
-                mime = response.headers.get("Content-Type", "").lower()
-                if "event-stream" in mime or (stream and "json" not in mime):
-                    text = _stream_output(response, probe=_probe)
-                else:
-                    text = _output(response.json())
-                if text:
-                    return text
-                raise RuntimeError("API trả về nội dung rỗng.")
     except InterruptedError:
         raise
-    except requests.Timeout:
-        raise RuntimeError("Hết thời gian chờ API.") from None
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise ApiCallError("Không đọc được URL, ảnh hoặc timeline.", kind='request') from None
+    try:
+        if timeline and not prompt.startswith(timeline):
+            prompt = f"SHOT TIMELINE & DIALOGUE:\n{timeline}\n\n{prompt}"
+        for index, (target, endpoint) in enumerate(endpoints):
+            request = _ApiRequest(_probe, bool(image_uris), timeout)
+            headers, payload = _request(endpoint, provider, model, key, system_prompt, prompt, image_uris, prefer_tier)
+            text = request.execute(target, endpoint, headers, payload, index + 1 < len(endpoints))
+            if text is not None:
+                return text
+    except InterruptedError:
+        raise
+    except requests.ConnectTimeout:
+        raise ApiCallError(f"Hết thời gian kết nối tới API (giới hạn {request.send_timeout:g} giây).",
+                           kind='transient') from None
+    except (requests.Timeout, TimeoutError):
+        raise request.read_timeout() from None
+    except requests.exceptions.ChunkedEncodingError:
+        raise ApiCallError("API ngắt luồng dữ liệu trước khi hoàn tất.", kind='transient', reduce_images=True) from None
+    except requests.ConnectionError as exc:
+        # iter_lines() wraps urllib3 read timeouts in ConnectionError.
+        if 'write timed out' in str(exc).lower() or 'write operation timed out' in str(exc).lower():
+            raise ApiCallError("Hết thời gian gửi dữ liệu tới API.", kind='transient', reduce_images=True) from None
+        if 'read timed out' in str(exc).lower() or any(type(a).__name__ == 'ReadTimeoutError' for a in exc.args):
+            raise request.read_timeout() from None
+        raise ApiCallError(f"Mất kết nối với API {request.phase}.", kind='transient', reduce_images=True) from None
+    except (requests.exceptions.InvalidURL, requests.exceptions.InvalidHeader, requests.exceptions.InvalidSchema):
+        raise ApiCallError("Cấu hình URL hoặc tiêu đề HTTP không hợp lệ.", kind='request') from None
+    except requests.exceptions.JSONDecodeError:
+        raise ApiCallError("Phản hồi HTTP không phải JSON hợp lệ.", kind='response') from None
     except requests.RequestException:
-        raise RuntimeError("Không kết nối được API hoặc phản hồi không hợp lệ.") from None
+        raise ApiCallError("Lỗi khi đọc phản hồi API.", kind='response') from None
+    except ConnectionError:
+        raise ApiCallError(f"Mất kết nối với API {request.phase}.", kind='transient', reduce_images=True) from None
     except OSError:
-        raise RuntimeError("Không đọc được ảnh hoặc timeline.") from None
+        raise ApiCallError("Lỗi cục bộ khi gửi yêu cầu API.", kind='request') from None
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
-        raise RuntimeError("Web URL hoặc định dạng phản hồi API không hợp lệ.") from None
-    raise RuntimeError("Không có endpoint API phù hợp.")
+        raise ApiCallError("Định dạng phản hồi API không hợp lệ.", kind='response') from None
+    raise ApiCallError("Không có endpoint API phù hợp.", kind='unavailable')
 
 
 def test_api_entry(entry: dict[str, Any]) -> str:

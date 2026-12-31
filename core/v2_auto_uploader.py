@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 import subprocess
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
 
-from core import post_status
+from core import cancel_manager, post_status
 from core.vpn_resolver import detect_expressvpn_cli, resolve_and_pin_vpn_for_account
 from core.bkt_db import BKTDatabase, DEFAULT_PART_DELAY_SEC
 
@@ -27,6 +30,194 @@ logger = logging.getLogger("V2AutoUploader")
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _HOST_REAL_IP: str = ""
+# Renew this inactivity window whenever the observed upload progress changes.
+UPLOAD_STALL_TIMEOUT_SEC = 60
+UPLOAD_MAX_ATTEMPTS = 3
+
+
+class UploadStalledError(RuntimeError):
+    """A file transfer stalled before Post was clicked, so the file can be retried."""
+
+
+_CAPTION_EDITOR_SELECTORS = (
+    '[data-e2e="caption-editor"][contenteditable="true"], '
+    '[data-e2e*="caption"] [contenteditable="true"], '
+    '.public-DraftEditor-content[contenteditable="true"], '
+    '[contenteditable="true"][data-placeholder*="description" i], '
+    'textarea[name="caption"], textarea[name="description"]',
+    '[contenteditable="true"][role="textbox"]',
+    '[contenteditable="true"]',
+)
+
+_CAPTION_PASTE_SCRIPT = r"""
+    var editor = arguments[0], text = arguments[1];
+    editor.focus();
+    var data = new DataTransfer();
+    data.setData('text/plain', text);
+    var event = new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true});
+    // Rich-text editors handle paste through their own state, including non-BMP Unicode.
+    if (!editor.dispatchEvent(event)) return true;
+    return document.execCommand('insertText', false, text);
+"""
+
+
+def _normalize_caption(text: str) -> str:
+    text = unicodedata.normalize('NFC', text or '').replace('\u200b', '').replace('\ufeff', '')
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _find_caption_editor(driver):
+    from selenium.webdriver.common.by import By
+
+    for selector in _CAPTION_EDITOR_SELECTORS:
+        boxes = [box for box in driver.find_elements(By.CSS_SELECTOR, selector)
+                 if box.is_displayed() and box.is_enabled()]
+        if len(boxes) == 1:
+            return boxes[0]
+        if len(boxes) > 1:
+            # Do not replace an unrelated editor when the caption is ambiguous.
+            return None
+    return None
+
+
+def _read_caption_editor(editor) -> str:
+    if editor.tag_name.lower() in ('textarea', 'input'):
+        return editor.get_attribute('value') or ''
+    return editor.get_attribute('innerText') or editor.text or ''
+
+
+def _ensure_tiktok_caption(driver, part_cap: str, idx: int, total: int,
+                           log_cb=None, abort_ev=None) -> tuple[bool, str]:
+    """Set the complete caption and read it back after the rich-text editor settles."""
+    from selenium.webdriver.common.keys import Keys
+
+    expected = str(part_cap or '').strip()
+    if not _normalize_caption(expected):
+        return False, f'Part {idx}/{total} thiếu caption đã chuẩn bị. Chưa bấm Đăng.'
+    deadline = time.monotonic() + 15.0
+    writes = 0
+    last_error = 'Không tìm thấy duy nhất một ô caption hiển thị.'
+    while time.monotonic() < deadline:
+        if abort_ev is not None and abort_ev.is_set():
+            return False, 'Đã dừng theo yêu cầu.'
+        cancel_manager.check_cancelled()
+        try:
+            editor = _find_caption_editor(driver)
+            if editor is None:
+                time.sleep(0.25)
+                continue
+            if _normalize_caption(_read_caption_editor(editor)) == _normalize_caption(expected):
+                # Reacquire after a render and require a second matching read.
+                time.sleep(0.4)
+                editor = _find_caption_editor(driver)
+                if editor is not None and _normalize_caption(_read_caption_editor(editor)) == _normalize_caption(expected):
+                    return True, 'OK'
+                last_error = 'Caption bị trang thay đổi sau khi nhập.'
+                continue
+            if writes >= 3:
+                break
+            writes += 1
+            _emit(log_cb, f'📝 [TikTok Studio] Part {idx}/{total}: Điền đầy đủ title + tag (lần {writes}/3).')
+            editor.click()
+            editor.send_keys(Keys.CONTROL, 'a')
+            editor.send_keys(Keys.BACKSPACE)
+            if writes == 2:
+                if not driver.execute_script(_CAPTION_PASTE_SCRIPT, editor, expected):
+                    raise RuntimeError('Trình soạn thảo không nhận thao tác dán caption.')
+            else:
+                editor.send_keys(expected)
+            # Commit the last hashtag token and close the suggestions before readback.
+            editor.send_keys(Keys.ESCAPE)
+            editor.send_keys(Keys.TAB)
+            last_error = 'Nội dung đọc lại chưa khớp đầy đủ title + tag.'
+            time.sleep(0.4)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            last_error = f'{type(exc).__name__}: {str(exc)[:180]}'
+            time.sleep(0.25)
+    message = f'Part {idx}/{total} chưa xác nhận được title + tag. {last_error} Chưa bấm Đăng, giữ MP4 để đăng tiếp.'
+    _emit(log_cb, f'❌ [TikTok Studio] {message}')
+    return False, message
+
+
+_UPLOAD_PROGRESS_SCRIPT = r"""
+    try {
+        var uploadedOk = document.querySelector('.info-status.success, .info-progress.success');
+        var statusBody = document.body ? (document.body.innerText || '') : '';
+        var hasUploadedBadge = !!(uploadedOk || /Uploaded\s*\([\d.]+\s*(MB|KB|GB)\)/i.test(statusBody));
+        var nodes = Array.from(document.querySelectorAll(
+            '.info-progress, .upload-progress-info, .progress-text, .progress-bar, [role="progressbar"], progress'
+        )).filter(function(el) {
+            var r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        });
+        var texts = nodes.map(function(el) {
+            return (el.innerText || el.getAttribute('aria-valuetext') || '').trim();
+        }).filter(Boolean);
+        var progressText = texts.join(' · ');
+        var amountPattern = /([\d]+(?:[.,]\d+)?)\s*(KB|MB|GB|B)\s*\/\s*([\d]+(?:[.,]\d+)?)\s*(KB|MB|GB|B)/i;
+        if (!amountPattern.test(progressText)) {
+            for (var leaf of document.querySelectorAll('span, div, p')) {
+                var leafText = (leaf.innerText || '').trim();
+                if (leaf.children.length === 0 && amountPattern.test(leafText)) {
+                    var rect = leaf.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) {
+                        progressText += (progressText ? ' · ' : '') + leafText;
+                        break;
+                    }
+                }
+            }
+        }
+        var amount = progressText.match(amountPattern);
+        var units = {B: 1 / 1048576, KB: 1 / 1024, MB: 1, GB: 1024};
+        var currentMB = amount ? Number(amount[1].replace(',', '.')) * units[amount[2].toUpperCase()] : null;
+        var totalMB = amount ? Number(amount[3].replace(',', '.')) * units[amount[4].toUpperCase()] : null;
+        var percentage = progressText.match(/(\d+(?:[.,]\d+)?)\s*%/);
+        var progress = percentage ? Number(percentage[1].replace(',', '.')) : null;
+        if (progress === null) {
+            for (var el of nodes) {
+                var raw = el.getAttribute('aria-valuenow');
+                var maxRaw = el.getAttribute('aria-valuemax');
+                if (raw === null && el.tagName.toLowerCase() === 'progress') {
+                    raw = el.value;
+                    maxRaw = el.max;
+                }
+                var value = raw === null ? NaN : Number(raw);
+                var max = maxRaw === null ? 100 : Number(maxRaw);
+                var min = Number(el.getAttribute('aria-valuemin') || 0);
+                if (Number.isFinite(value) && Number.isFinite(max) && max > min) {
+                    progress = 100 * (value - min) / (max - min);
+                    break;
+                }
+            }
+        }
+        var hasActiveBar = nodes.some(function(el) {
+            return el.matches('.info-progress, .progress-bar, [role="progressbar"], progress') &&
+                   !el.classList.contains('success');
+        });
+        var isRunning = currentMB !== null && totalMB > 0 ? currentMB < totalMB :
+                        (progress !== null ? progress < 100 : hasActiveBar);
+        return {isSuccess: hasUploadedBadge, isRunningPercent: !hasUploadedBadge && isRunning,
+                text: progressText, progress: progress, percent: progress,
+                currentMB: currentMB, totalMB: totalMB};
+    } catch (e) {
+        return {isSuccess: false, isRunningPercent: false, text: '', progress: null};
+    }
+"""
+
+_UPLOAD_PAGE_STATE_SCRIPT = r"""
+    var btn = document.querySelector('button[data-e2e="post_video_button"]');
+    var fail = document.querySelector('.info-status.fail');
+    var fileInput = document.querySelector("input[type='file']");
+    var hasActiveProg = !!document.querySelector('.info-progress:not(.success), .progress-bar:not(.success)');
+    var isUploaded = !hasActiveProg && !!document.querySelector('.info-status.success, .info-progress.success');
+    if (fail) return "FAIL";
+    if (isUploaded) return "UPLOADED";
+    if (btn && btn.getAttribute('data-disabled') !== 'true' && btn.getAttribute('aria-disabled') !== 'true' && !btn.disabled) return "GO";
+    if (fileInput && !btn && !document.querySelector('[contenteditable="true"]')) return "VIDEO_MISSING";
+    return false;
+"""
 
 
 def _capture_host_real_ip_if_unconnected(cli: str) -> str:
@@ -607,55 +798,78 @@ def _ensure_tiktok_upload_tab(
     return True, "OK"
 
 
-def _navigate_next_part_to_upload(driver, idx: int, log_cb: Callable[[str], None] | None = None) -> None:
-    """Chuẩn 100% AutoTT (tiktok_studio.py:5550-5607): chọn đúng tab tiktok.com và chuyển siêu tốc từ /content về /upload trong cùng Tab 2."""
+_UPLOAD_INPUT_READY_SCRIPT = "return !!document.querySelector(\"input[type='file']:not([disabled])\");"
+
+
+def _navigate_next_part_to_upload(driver, idx: int, log_cb: Callable[[str], None] | None = None,
+                                  *, abort_ev=None) -> bool:
+    """Open a fresh Studio form without selecting a file. Only report ready once the input exists."""
+    def stopped() -> bool:
+        return (abort_ev is not None and abort_ev.is_set()) or cancel_manager.is_cancelled()
+
+    if stopped():
+        return False
     try:
-        target_h = None
-        for h in driver.window_handles:
-            try:
-                driver.switch_to.window(h)
-                u_h = str(driver.current_url or "").lower()
-                if "tiktok.com" in u_h and not u_h.startswith("chrome-extension://"):
-                    target_h = h
-                    break
-            except Exception:
-                continue
-        if target_h:
-            driver.switch_to.window(target_h)
+        # Keep the active Studio tab instead of visiting the profile's startup tab again.
+        current = str(driver.current_url or "").lower()
+        if "/login" in current:
+            return False
+        if "tiktok.com/tiktokstudio/" not in current:
+            original_tab = driver.current_window_handle
+            for h in reversed(driver.window_handles):
+                try:
+                    driver.switch_to.window(h)
+                    if "tiktok.com/tiktokstudio/" in str(driver.current_url or "").lower():
+                        break
+                except Exception:
+                    continue
+            else:
+                driver.switch_to.window(original_tab)
     except Exception:
         pass
 
     _emit(log_cb, f"🔄 [TikTok Studio] Chuẩn bị nạp Part {idx}, chuyển về trang Upload...")
+    upload_url = "https://www.tiktok.com/tiktokstudio/upload?lang=en"
     try:
-        driver.execute_script(
-            """
-            var btn = document.querySelector('a[href*="/tiktokstudio/upload"], a[href*="/upload"]');
-            if (btn) { btn.click(); }
-            """
-        )
-    except Exception:
-        pass
-    time.sleep(0.6)
-    try:
-        cur_chk = str(driver.current_url or "").lower()
-        if "tiktokstudio/upload" not in cur_chk:
-            driver.execute_script("window.location.href = 'https://www.tiktok.com/tiktokstudio/upload?lang=en';")
+        if "tiktokstudio/upload" in str(driver.current_url or "").lower():
+            # A success dialog can confirm the post before TikTok leaves the previous form.
+            driver.get(upload_url)
+        else:
+            clicked = driver.execute_script(
+                """
+                var btn = document.querySelector('a[href*="/tiktokstudio/upload"], a[href*="/upload"]');
+                if (!btn) return false;
+                btn.click();
+                return true;
+                """
+            )
+            deadline = time.monotonic() + 0.6
+            while clicked and "tiktokstudio/upload" not in str(driver.current_url or "").lower():
+                if stopped():
+                    return False
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+            if "tiktokstudio/upload" not in str(driver.current_url or "").lower():
+                driver.execute_script("window.location.href = arguments[0];", upload_url)
     except Exception:
         try:
-            driver.get("https://www.tiktok.com/tiktokstudio/upload?lang=en")
+            driver.get(upload_url)
         except Exception:
             pass
 
-    wait_nav_start = time.time()
-    while time.time() - wait_nav_start < 15.0:
+    deadline = time.monotonic() + 15.0
+    while not stopped() and time.monotonic() < deadline:
         try:
             cur_chk = str(driver.current_url or "").lower()
-            has_inp_nav = bool(driver.execute_script("return !!document.querySelector(\"input[type='file']\");"))
-            if "tiktokstudio/upload" in cur_chk and has_inp_nav:
-                break
+            if "/login" in cur_chk:
+                return False
+            if "tiktokstudio/upload" in cur_chk and driver.execute_script(_UPLOAD_INPUT_READY_SCRIPT):
+                return True
         except Exception:
             pass
         time.sleep(0.4)
+    return False
 
 
 def _wait_for_upload_file_input(driver, log_cb: Callable[[str], None] | None = None):
@@ -853,6 +1067,94 @@ def _probe_mp4_duration_sec(mp4_path: str) -> float:
     return 0.0
 
 
+def _upload_progress_metrics(data: dict) -> tuple[float | None, float | None]:
+    """Normalize displayed amounts to MB, using percentage only when MB is absent."""
+    def number(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            value = float(str(value).replace(',', '.'))
+            return value if math.isfinite(value) and value >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    text = str(data.get("text") or "")
+    current_mb = number(data.get("currentMB"))
+    if current_mb is None:
+        amount = re.search(r"(\d+(?:[.,]\d+)?)\s*(KB|MB|GB|B)\s*/\s*(\d+(?:[.,]\d+)?)\s*(KB|MB|GB|B)",
+                           text, flags=re.IGNORECASE)
+        if amount:
+            value = number(amount[1])
+            if value is not None:
+                current_mb = value * {'B': 1 / 1048576, 'KB': 1 / 1024,
+                                      'MB': 1, 'GB': 1024}[amount[2].upper()]
+    percent = number(data.get("percent"))
+    if percent is None:
+        percent = number(data.get("progress"))
+    if percent is None:
+        match = re.search(r"(\d+(?:[.,]\d+)?)\s*%", text)
+        percent = number(match[1]) if match else None
+    if percent is not None and percent > 100:
+        percent = None
+    return current_mb, percent
+
+
+def _wait_for_video_upload(driver, idx: int, total: int,
+                           log_cb: Callable[[str], None] | None = None,
+                           abort_ev=None) -> tuple[bool, str]:
+    """Allow slow uploads to continue while observable progress keeps changing."""
+    started = last_progress = last_log = time.monotonic()
+    last_mb = last_percent = None
+    while True:
+        if abort_ev is not None and abort_ev.is_set():
+            return False, "Đã dừng theo yêu cầu."
+        cancel_manager.check_cancelled()
+        progress_data = driver.execute_script(_UPLOAD_PROGRESS_SCRIPT) or {}
+        state = driver.execute_script(_UPLOAD_PAGE_STATE_SCRIPT)
+        now = time.monotonic()
+        elapsed = now - started
+        progress_text = str(progress_data.get("text") or "").strip()
+        running = bool(progress_data.get("isRunningPercent"))
+
+        if state == "FAIL":
+            return False, f"TikTok báo Upload failed cho Part {idx}/{total}."
+        if state == "VIDEO_MISSING" and not running and elapsed > 8:
+            return False, f"TikTok làm mất video trên trang upload ở Part {idx}/{total}."
+        if progress_data.get("isSuccess") or (state in ("UPLOADED", "GO") and not running):
+            _emit(log_cb, f"✅ [TikTok Studio] Part {idx}/{total} đã nạp xong lên TikTok "
+                          f"({elapsed:.1f}s) — chuẩn bị bấm Đăng!")
+            return True, "OK"
+
+        current_mb, percent = _upload_progress_metrics(progress_data)
+        # MB takes priority even when the rounded percentage is unchanged or misleading.
+        advanced = False
+        if current_mb is not None:
+            if last_mb is None or current_mb > last_mb:
+                last_mb = current_mb
+                advanced = True
+        elif percent is not None and (last_percent is None or percent > last_percent):
+            advanced = True
+        if percent is not None:
+            last_percent = max(last_percent if last_percent is not None else 0, percent)
+        if advanced:
+            last_progress = now
+        idle = now - last_progress
+        value = f"{current_mb:g} MB" if current_mb is not None else (f"{percent:g}%" if percent is not None else "")
+        detail = f" [{progress_text[:180] or value}]" if progress_text or value else ""
+        if idle >= UPLOAD_STALL_TIMEOUT_SEC:
+            reason = ("không đọc được số MB hoặc phần trăm tải lên" if last_mb is None and last_percent is None
+                      else "không ghi nhận thêm dữ liệu tải lên")
+            raise UploadStalledError(f"Part {idx}/{total} {reason} "
+                                     f"trong {UPLOAD_STALL_TIMEOUT_SEC:g} giây{detail}.")
+        if now - last_log >= 15:
+            last_log = now
+            wait_note = (f" · Chưa tăng {idle:.0f}/{UPLOAD_STALL_TIMEOUT_SEC:g}s."
+                         if idle >= 15 else " · Tiến độ tải lên vẫn tăng.")
+            _emit(log_cb, f"⏳ [TikTok Studio] Part {idx}/{total}: Đang nạp video{detail} "
+                          f"({elapsed:.0f}s){wait_note}")
+        time.sleep(0.5)
+
+
 def _autott_upload_and_post_part(
     driver,
     abs_mp4: str,
@@ -862,13 +1164,37 @@ def _autott_upload_and_post_part(
     log_cb: Callable[[str], None] | None = None,
     abort_ev=None,
 ) -> tuple[bool, str]:
-    """Chép nguyên bản 100% từ E:\\AutoTT\\core\\uploader\\tiktok_studio.py (lines 3021-5035):
-    send_keys -> dập tooltip -> get_upload_progress_info / check_upload_page_state -> js_bomb_violation (bấm Post + húc TUXModal -> chờ /content).
-    """
+    """Retry this file only for a stalled upload detected before any Post click."""
+    for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+        if abort_ev is not None and abort_ev.is_set():
+            return False, "Đã dừng theo yêu cầu."
+        cancel_manager.check_cancelled()
+        try:
+            return _upload_and_post_part_once(driver, abs_mp4, part_cap, idx, total,
+                                              log_cb=log_cb, abort_ev=abort_ev)
+        except UploadStalledError as exc:
+            if attempt == UPLOAD_MAX_ATTEMPTS:
+                return False, f"{exc} Đã thử {attempt} lần. Giữ MP4 để đăng tiếp sau."
+            _emit(log_cb, f"🔄 [TikTok Studio] {exc} Làm mới trang và tải lại đúng Part {idx}/{total} "
+                          f"(lần {attempt + 1}/{UPLOAD_MAX_ATTEMPTS}).")
+            if abort_ev is not None and abort_ev.is_set():
+                return False, "Đã dừng theo yêu cầu."
+            cancel_manager.check_cancelled()
+            driver.refresh()
+    raise AssertionError("Không còn lượt tải file")
+
+
+def _upload_and_post_part_once(
+    driver,
+    abs_mp4: str,
+    part_cap: str,
+    idx: int,
+    total: int,
+    log_cb: Callable[[str], None] | None = None,
+    abort_ev=None,
+) -> tuple[bool, str]:
+    """Upload a file, wait for completion, then post and await TikTok confirmation."""
     from selenium.webdriver.common.by import By
-    from selenium.webdriver.common.keys import Keys
-    from selenium.webdriver.support.ui import WebDriverWait
-    from selenium.webdriver.support import expected_conditions as EC
 
     # CHỐT CHẶN SINH TỬ BKT 1 PHÚT: Tuyệt đối cấm nạp bất kỳ file MP4 nào < 60.5s lên TikTok Studio!
     real_dur = _probe_mp4_duration_sec(abs_mp4)
@@ -883,22 +1209,25 @@ def _autott_upload_and_post_part(
     file_in, fi_err = _wait_for_upload_file_input(driver, log_cb=log_cb)
     if file_in is None:
         return False, fi_err
+    if abort_ev is not None and abort_ev.is_set():
+        return False, "Đã dừng theo yêu cầu."
+    cancel_manager.check_cancelled()
     file_in.send_keys(abs_mp4)
     _emit(log_cb, f"⏳ [TikTok Studio] Đã nạp file Part {idx}/{total} ({Path(abs_mp4).name[:60]}...)...")
 
-    # 1. Chờ ô Caption xuất hiện (tiktok_studio.py:3030-3064)
-    cap_found = False
-    wait_cap_start = time.time()
-    while time.time() - wait_cap_start < 25.0:
+    # Let the upload form mount before handling its tooltips and cover editor.
+    # The caption itself is filled and verified after the file transfer finishes.
+    wait_cap_start = time.monotonic()
+    while time.monotonic() - wait_cap_start < 25.0:
+        if abort_ev is not None and abort_ev.is_set():
+            return False, 'Đã dừng theo yêu cầu.'
+        cancel_manager.check_cancelled()
         try:
-            if driver.find_elements(By.XPATH, "//div[@contenteditable='true']"):
-                cap_found = True
+            if _find_caption_editor(driver) is not None:
                 break
         except Exception:
             pass
         time.sleep(0.2)
-    if not cap_found:
-        WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.XPATH, "//div[@contenteditable='true']")))
 
     # 2. Dập Tooltip rác & nút Got it / Allow (tiktok_studio.py:3075-3144 & 4188-4236)
     try:
@@ -994,77 +1323,10 @@ def _autott_upload_and_post_part(
     except Exception:
         pass
 
-    # Nếu tên file đã mang đủ Title + Hashtag thì giữ nguyên như AutoTT; chỉ gõ bù nếu ô caption rỗng / chỉ có 'Part ...'
-    try:
-        cap_boxes = driver.find_elements(By.XPATH, "//div[@contenteditable='true']")
-        if cap_boxes and part_cap:
-            cur_cap = (cap_boxes[0].text or "").strip()
-            if len(cur_cap) < 18 or cur_cap.lower().startswith("part "):
-                cap_boxes[0].click()
-                time.sleep(0.25)
-                cap_boxes[0].send_keys(Keys.CONTROL, "a")
-                cap_boxes[0].send_keys(Keys.BACKSPACE)
-                time.sleep(0.2)
-                cap_boxes[0].send_keys(part_cap[:2100])
-                time.sleep(0.3)
-    except Exception:
-        pass
-
-    # 3. Chờ video nạp xong — NGUYÊN BẢN get_upload_progress_info + check_upload_page_state của AutoTT (tiktok_studio.py:3860-4459)
-    js_get_progress = r"""
-        try {
-            var uploadedOk = document.querySelector('.info-status.success');
-            var progressOk = document.querySelector('.info-progress.success');
-            var statusBody = document.body ? (document.body.innerText || '') : '';
-            var hasUploadedBadge = !!(uploadedOk || progressOk || /Uploaded\s*\([\d.]+\s*(MB|KB|GB)\)/i.test(statusBody));
-            var progEl = document.querySelector('.info-progress, .upload-progress-info, .progress-text');
-            var progText = progEl ? (progEl.innerText || '').trim() : '';
-            var hasActiveBar = !!document.querySelector('.info-progress:not(.success), .progress-bar:not(.success)');
-            var isRunningPercent = !hasUploadedBadge && (hasActiveBar || /\d+(\.\d+)?\s*%/.test(progText));
-            return { isSuccess: hasUploadedBadge, isRunningPercent: isRunningPercent, text: progText };
-        } catch (e) {
-            return { isSuccess: false, isRunningPercent: false, text: '' };
-        }
-    """
-    js_check_page_state = r"""
-        var btn = document.querySelector('button[data-e2e="post_video_button"]');
-        var fail = document.querySelector('.info-status.fail');
-        var fileInput = document.querySelector("input[type='file']");
-        var hasActiveProg = !!document.querySelector('.info-progress:not(.success), .progress-bar:not(.success)');
-        var isUploaded = !hasActiveProg && !!document.querySelector('.info-status.success, .info-progress.success');
-        if (isUploaded) return "UPLOADED";
-        if (btn && btn.getAttribute('data-disabled') !== 'true' && btn.getAttribute('aria-disabled') !== 'true' && !btn.disabled) return "GO";
-        if (fail) return "FAIL";
-        if (fileInput && !btn && !document.querySelector('[contenteditable="true"]')) return "VIDEO_MISSING";
-        return false;
-    """
-
-    wait_start = time.time()
-    last_log_wait = wait_start
-    while True:
-        if abort_ev is not None and abort_ev.is_set():
-            return False, "Đã dừng theo yêu cầu."
-        elapsed = time.time() - wait_start
-        prog_data = driver.execute_script(js_get_progress) or {}
-        is_up_done = bool(prog_data.get("isSuccess"))
-        is_running_pct = bool(prog_data.get("isRunningPercent"))
-        prog_txt = str(prog_data.get("text") or "").strip()
-        wait_state = driver.execute_script(js_check_page_state)
-
-        if wait_state == "FAIL":
-            return False, f"TikTok báo Upload failed cho Part {idx}/{total}."
-        if wait_state == "VIDEO_MISSING" and elapsed > 8.0:
-            return False, f"TikTok làm mất video trên trang upload ở Part {idx}/{total}."
-        if is_up_done or (wait_state in ("UPLOADED", "GO") and not is_running_pct):
-            _emit(log_cb, f"✅ [TikTok Studio] Part {idx}/{total} đã nạp xong lên TikTok ({elapsed:.1f}s) — chuẩn bị bấm Đăng!")
-            break
-        if elapsed > 300.0:
-            return False, f"Quá 300s mà Part {idx}/{total} vẫn chưa nạp xong ({prog_txt})."
-        if time.time() - last_log_wait >= 15.0:
-            last_log_wait = time.time()
-            detail = f" [{prog_txt}]" if prog_txt else ""
-            _emit(log_cb, f"⏳ [TikTok Studio] Part {idx}/{total}: Đang chờ nạp video{detail} ({elapsed:.0f}s/300s)...")
-        time.sleep(0.5)
+    # 3. Wait for file upload completion, renewing the wait when progress changes.
+    uploaded, upload_error = _wait_for_video_upload(driver, idx, total, log_cb=log_cb, abort_ev=abort_ev)
+    if not uploaded:
+        return False, upload_error
 
     time.sleep(0.4)
 
@@ -1192,6 +1454,7 @@ def _autott_upload_and_post_part(
     """
 
     post_click_sent = False
+    caption_verified = False
     post_sent_time = 0.0
     popup_stuck_start: float | None = None
 
@@ -1312,6 +1575,18 @@ def _autott_upload_and_post_part(
             time.sleep(0.8)
             continue
 
+        # TikTok may auto-fill or replace the filename during upload. Verify the
+        # prepared caption after upload and before every possible Post click.
+        caption_ok, caption_error = _ensure_tiktok_caption(
+            driver, part_cap, idx, total, log_cb=log_cb, abort_ev=abort_ev
+        )
+        if not caption_ok:
+            return False, caption_error
+        if not caption_verified:
+            tag_count = len(re.findall(r'(?<!\S)#\S+', part_cap))
+            _emit(log_cb, f'✅ [TikTok Studio] Part {idx}/{total}: Đã kiểm tra caption đầy đủ '
+                          f'({len(part_cap)} ký tự, {tag_count} hashtag).')
+            caption_verified = True
         status = driver.execute_script(js_bomb_violation)
         cur_u = str(driver.current_url or "").lower()
         if "/tiktokstudio/content" in cur_u or "/content" in cur_u or "/manage" in cur_u:
@@ -1337,6 +1612,64 @@ def _autott_upload_and_post_part(
         time.sleep(0.5)
 
     return False, f"Quá thời gian xác nhận đăng xong Part {idx}/{total} sau khi chờ nút Post."
+
+
+def load_saved_upload_caption(caption_text: str, manifest_path: Path | None, job_id: int = 0) -> str:
+    """Read the rendered job's full caption independently of its MP4 filename."""
+    caption, _ = _load_upload_text(caption_text, manifest_path, job_id)
+    return caption
+
+
+def _load_upload_text(caption_text: str, manifest_path: Path | None, job_id: int) -> tuple[str, str]:
+    """Keep the source title alongside the caption so a literal # in it is unambiguous."""
+    fallback = str(caption_text or "").strip()
+    if manifest_path is None:
+        return fallback, ""
+    manifest_path = Path(manifest_path)
+    try:
+        saved = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    if job_id and str(saved.get("job_id") or job_id) != str(job_id):
+        return fallback, ""
+    # Action Story captions belong to individual reviewed Part entries.
+    if saved.get("work_mode") == "action_story":
+        return fallback, ""
+    title = str(saved.get("title") or "").strip()
+    caption = str(saved.get("caption") or "").strip()
+    if caption:
+        return caption, title
+    tags = saved.get("hashtags") or ""
+    if isinstance(tags, (list, tuple)):
+        tags = " ".join(str(tag).strip() for tag in tags if str(tag).strip())
+    tags = str(tags).strip()
+    if title and tags:
+        return f"{title} {tags}", title
+    try:
+        caption = (manifest_path.parent / "caption.txt").read_text(encoding="utf-8-sig").strip()
+    except (OSError, ValueError):
+        caption = ""
+    return caption or fallback or f"{title} {tags}".strip(), title
+
+
+def _caption_for_part(caption: str, title: str, index: int, total: int) -> str:
+    """Insert the generated label between the original title and the upload tags."""
+    caption = caption.strip()
+    if total <= 1 or not caption:
+        return caption
+    title = str(title or "").strip()
+    if title and (caption == title or caption.startswith(title + " #")):
+        return f"{title} - Part {index}{caption[len(title):]}"
+
+    # Old jobs may only have a caption. Only a final block of tags can be
+    # separated safely, and a numeric reference such as '#1' is title text.
+    tags = re.search(r"(?:\s+#(?!\d+(?:\s|$))\S+)+$", caption)
+    head = caption[:tags.start()] if tags else caption
+    if re.search(rf"(?:^| - )Part {index}$", head, re.IGNORECASE):
+        return caption
+    return f"{head} - Part {index}{caption[len(head):]}"
 
 
 def _load_uploaded_part_indices(manifest_path: Path | None) -> set[int]:
@@ -1403,11 +1736,13 @@ def upload_parts_via_tiktok_studio(
     caption_text: str,
     country_code: str = "US",
     require_vpn_guard: bool = True,
-    part_delay_sec: int = DEFAULT_PART_DELAY_SEC,
+    part_delay_sec: int = DEFAULT_PART_DELAY_SEC,  # Accepted for older callers, ignored.
     manifest_path: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
+    action_parts: list[dict[str, Any]] | None = None,
     db: BKTDatabase | None = None,
     job_id: int = 0,
+    on_last_part: Callable[[], None] | None = None,
 ) -> tuple[bool, str]:
     """Upload all remaining MP4 parts sequentially to TikTok Studio (with per-Part anti-disconnect resume)."""
     from selenium.webdriver.common.by import By
@@ -1418,7 +1753,21 @@ def upload_parts_via_tiktok_studio(
     if not parts:
         return False, "Không có file MP4 nào để đăng."
 
-    already_done = _load_uploaded_part_indices(manifest_path)
+    title = ""
+    if action_parts is not None:
+        from core.action_story_output import read_manifest
+
+        if len(action_parts) != len(parts) or not manifest_path or not manifest_path.is_file():
+            return False, 'Thiếu thông tin duyệt MP4 Action Story AI.'
+        saved = read_manifest(manifest_path.parent)
+        uploaded = saved.get('uploaded_parts')
+        if (not isinstance(uploaded, list) or any(type(i) is not int or not 1 <= i <= len(parts) for i in uploaded)
+                or saved.get('action_parts') != action_parts or saved.get('parts') != parts):
+            return False, 'Trạng thái loạt Action Story AI đã thay đổi. Kiểm tra lại trước khi đăng.'
+        already_done = set(uploaded)
+    else:
+        already_done = _load_uploaded_part_indices(manifest_path)
+        caption_text, title = _load_upload_text(caption_text, manifest_path, job_id)
     driver = _attach_selenium(debug_addr, driver_path)
     total = len(parts)
     uploaded_ok = 0
@@ -1451,23 +1800,32 @@ def upload_parts_via_tiktok_studio(
             if "/login" in cur_url:
                 return False, "Nick TikTok chưa đăng nhập trên GPM Profile này (/login)."
 
-            part_cap = caption_text.strip()
-            if total > 1 and f"part {idx}" not in part_cap.lower():
-                if " #" in part_cap:
-                    head_t, tail_h = part_cap.split(" #", 1)
-                    part_cap = f"{head_t.strip()} - Part {idx} #{tail_h.strip()}"
-                else:
-                    part_cap = f"{part_cap} - Part {idx}" if part_cap else f"Part {idx}"
+            if action_parts is not None:
+                from core import cancel_manager
+                from core.action_story_output import verify_action_mp4
 
+                cancel_manager.check_cancelled()
+                entry = action_parts[idx - 1]
+                path = Path(abs_mp4)
+                if (entry['index'] != idx or entry['path'] != abs_mp4 or path.stat().st_size != entry['size']
+                        or path.stat().st_mtime_ns != entry['mtime_ns']):
+                    return False, f'Part {idx} đã thay đổi sau khi duyệt. Cần kiểm tra lại.'
+                verify_action_mp4(path, entry['expected_sec'])
+                caption_text = entry['caption']
+                title = entry.get('title', '')
+            part_cap = _caption_for_part(caption_text, title, idx, total)
+
+            if on_last_part and all(i in already_done for i in range(idx + 1, total + 1)):
+                on_last_part()
             ok_p, msg_p = _autott_upload_and_post_part(driver, abs_mp4, part_cap, idx, total, log_cb=log_cb)
             if not ok_p:
                 return False, msg_p
 
             _record_successful_post(manifest_path, idx, db, job_id, log_cb)
+            if action_parts is not None and idx not in _load_uploaded_part_indices(manifest_path):
+                return False, f'Part {idx} đã đăng nhưng không lưu được trạng thái. Kiểm tra trước khi thử lại.'
             uploaded_ok += 1
             _emit(log_cb, f"✅ [TikTok Studio] Hoàn tất đăng Part {idx}/{total}!")
-            if idx < total:
-                time.sleep(max(2, int(part_delay_sec or DEFAULT_PART_DELAY_SEC)))
 
         return True, f"Đã đăng thành công {uploaded_ok}/{total} Part lên TikTok Studio!"
     finally:
@@ -1484,12 +1842,14 @@ def auto_upload_job_parts(
     caption_text: str,
     gpm_api_url: str,
     expressvpn_cli: str = "",
-    part_delay_sec: int = DEFAULT_PART_DELAY_SEC,
+    part_delay_sec: int = DEFAULT_PART_DELAY_SEC,  # Accepted for older callers, ignored.
     chrome_scale: float = 0.80,
     hide_desktop2: bool = False,
     manifest_path: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
+    action_parts: list[dict[str, Any]] | None = None,
     job_id: int = 0,
+    on_last_part: Callable[[], None] | None = None,
 ) -> tuple[bool, str]:
     """Full Phase-3 Auto-Up orchestration: Sticky ExpressVPN -> Compact/Hidden GPM Profile -> TikTok Studio -> Clean Close."""
     acc_id = int(account["id"])
@@ -1524,9 +1884,10 @@ def auto_upload_job_parts(
             caption_text=caption_text,
             country_code=str(account.get("country") or "US"),
             require_vpn_guard=bool(vpn_info),
-            part_delay_sec=part_delay_sec,
+            action_parts=action_parts,
             manifest_path=manifest_path,
             log_cb=log_cb,
+            on_last_part=on_last_part,
         )
     finally:
         close_gpm_profile(gpm_api_url, gpm_id)
@@ -1547,22 +1908,23 @@ class StreamingTikTokUploader:
         caption_text: str,
         gpm_api_url: str,
         expressvpn_cli: str = "",
-        part_delay_sec: int = DEFAULT_PART_DELAY_SEC,
+        part_delay_sec: int = DEFAULT_PART_DELAY_SEC,  # Accepted for older callers, ignored.
         log_cb: Callable[[str], None] | None = None,
         chrome_scale: float = 0.80,
         hide_desktop2: bool = False,
         job_id: int = 0,
+        on_last_part: Callable[[], None] | None = None,
     ):
         import queue
         import threading
 
         self.db = db
         self.job_id = job_id
+        self.on_last_part = on_last_part
         self.account = account
         self.caption_text = caption_text
         self.gpm_api_url = gpm_api_url
         self.expressvpn_cli = expressvpn_cli
-        self.part_delay_sec = max(2, min(120, int(part_delay_sec or DEFAULT_PART_DELAY_SEC)))
         self.log_cb = log_cb
         self.chrome_scale = max(0.4, min(1.0, float(chrome_scale or 0.80)))
         self.hide_desktop2 = bool(hide_desktop2)
@@ -1605,12 +1967,23 @@ class StreamingTikTokUploader:
         if not os.path.isfile(abs_mp4):
             return False, f"Thiếu file Part #{idx}: {abs_mp4}"
 
-        if not already_on_upload_page:
-            _navigate_next_part_to_upload(driver, idx, log_cb=self.log_cb)
-
         cur_url = (driver.current_url or "").lower()
         if "/login" in cur_url:
             return False, "Nick TikTok chưa đăng nhập trên GPM Profile này (/login)."
+
+        # A slow form can finish loading after the initial readiness check times out.
+        if not already_on_upload_page and "tiktokstudio/upload" in cur_url:
+            try:
+                already_on_upload_page = bool(driver.execute_script(_UPLOAD_INPUT_READY_SCRIPT))
+            except Exception:
+                pass
+        # The tab can also redirect back to Content while the renderer is working.
+        if not already_on_upload_page or ("tiktok.com/" in cur_url and "tiktokstudio/upload" not in cur_url):
+            _navigate_next_part_to_upload(driver, idx, log_cb=self.log_cb, abort_ev=self._abort)
+            if "/login" in (driver.current_url or "").lower():
+                return False, "Nick TikTok chưa đăng nhập trên GPM Profile này (/login)."
+        if self._abort.is_set():
+            return False, "Đã dừng theo yêu cầu."
 
         # Detect crashed / blank page and auto-reload once
         body_len = driver.execute_script("return (document.body && document.body.innerText || '').trim().length;") or 0
@@ -1628,13 +2001,10 @@ class StreamingTikTokUploader:
         if has_cap:
             return False, "TikTok yêu cầu xác minh Captcha — đã dừng an toàn để bạn xử lý trên GPM."
 
-        part_cap = self.caption_text.strip()
-        if total > 1 and f"part {idx}" not in part_cap.lower():
-            if " #" in part_cap:
-                head_t, tail_h = part_cap.split(" #", 1)
-                part_cap = f"{head_t.strip()} - Part {idx} #{tail_h.strip()}"
-            else:
-                part_cap = f"{part_cap} - Part {idx}" if part_cap else f"Part {idx}"
+        caption, title = _load_upload_text(
+            self.caption_text, Path(mp4_path).parent / "manifest.json", self.job_id
+        )
+        part_cap = _caption_for_part(caption, title, idx, total)
 
         ok_p, msg_p = _autott_upload_and_post_part(
             driver, abs_mp4, part_cap, idx, total, log_cb=self.log_cb, abort_ev=self._abort
@@ -1685,28 +2055,40 @@ class StreamingTikTokUploader:
                 self.ok, self.message = False, f"{tab_msg} ('{acc_name}')"
                 return
 
-            first_part = True
+            upload_page_ready = True
             total_expected = 0
             while not self._abort.is_set():
+                # The renderer queues only finished MP4s. A ready part needs no cooldown.
                 item = self._q.get()
-                if item is None:
+                if item is None or self._abort.is_set():
                     break
                 p_idx, p_total, mp4_path = item
                 total_expected = max(total_expected, p_total)
                 # Chống đăng trùng khi chạy tiếp sau đứt mạng: Part nào đã đăng thành công (ghi trong manifest.json) thì bỏ qua
-                if p_idx in _load_uploaded_part_indices(Path(mp4_path).parent / "manifest.json"):
+                already_done = _load_uploaded_part_indices(Path(mp4_path).parent / "manifest.json")
+                if p_idx in already_done:
                     _emit(self.log_cb, f"♻️ [Chống Dis] Part {p_idx}/{p_total} đã đăng thành công trước đó → bỏ qua, chờ Part kế tiếp!")
                     self.uploaded_count += 1
                     continue
-                ok_p, msg_p = self._upload_single_part(driver, mp4_path, p_idx, p_total, already_on_upload_page=first_part)
-                first_part = False
+                next_idx = next((i for i in range(p_idx + 1, p_total + 1) if i not in already_done), None)
+                if next_idx is None and self.on_last_part and not self._abort.is_set():
+                    self.on_last_part()
+                ok_p, msg_p = self._upload_single_part(driver, mp4_path, p_idx, p_total,
+                                                      already_on_upload_page=upload_page_ready)
                 if not ok_p:
                     self.ok, self.message = False, msg_p
                     return
                 self.uploaded_count += 1
-                if p_idx < p_total and not self._abort.is_set():
-                    _emit(self.log_cb, f"⏳ [Giãn cách] Nghỉ {self.part_delay_sec}s trước khi đăng Part {p_idx + 1}/{p_total}...")
-                    time.sleep(self.part_delay_sec)
+                # Load the next form after confirmed success, before blocking on the renderer.
+                # Only push_part can release the next file for upload.
+                if next_idx is not None and not self._abort.is_set():
+                    upload_page_ready = _navigate_next_part_to_upload(
+                        driver, next_idx, log_cb=self.log_cb, abort_ev=self._abort,
+                    )
+                    if upload_page_ready:
+                        _emit(self.log_cb, f"✅ [Cuốn Chiếu] Trang Upload đã sẵn sàng cho Part {next_idx}/{p_total}.")
+                    elif not self._abort.is_set():
+                        _emit(self.log_cb, f"[Cuốn Chiếu] Trang Upload chưa sẵn sàng, sẽ kiểm tra lại khi nhận Part {next_idx}/{p_total}.")
 
             if self._abort.is_set():
                 self.ok, self.message = False, "Đã hủy phiên upload do quá trình render dừng."
